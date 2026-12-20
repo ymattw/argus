@@ -67,10 +67,6 @@ struct CollectArgs {
     #[arg(long, env = "ARGUS_DB", default_value = DEFAULT_DB_PATH)]
     db: PathBuf,
 
-    /// Number of days to retain historical samples
-    #[arg(long, default_value_t = 365)]
-    retention_days: u64,
-
     /// Network interface override (default: auto-detect from /proc/net/route)
     #[arg(long)]
     iface: Option<String>,
@@ -116,11 +112,9 @@ fn main() -> ExitCode {
             args.threshold,
             args.utc,
         ),
-        Some(Command::Collect(args)) => collector::run_collector(
-            &args.db,
-            args.retention_days,
-            args.iface.as_deref(),
-        ),
+        Some(Command::Collect(args)) => {
+            collector::run_collector(&args.db, args.iface.as_deref())
+        }
         Some(Command::Report(args)) => report::run_report(
             &args.db,
             args.range,
@@ -169,8 +163,6 @@ mod tests {
             "collect",
             "--db",
             "/tmp/test.db",
-            "--retention-days",
-            "90",
             "--iface",
             "ens3",
         ])
@@ -178,19 +170,18 @@ mod tests {
         match cli.command {
             Some(Command::Collect(a)) => {
                 assert_eq!(a.db, PathBuf::from("/tmp/test.db"));
-                assert_eq!(a.retention_days, 90);
                 assert_eq!(a.iface.as_deref(), Some("ens3"));
             }
             _ => panic!("expected collect subcommand"),
         }
 
         let cli = Cli::try_parse_from([
-            "argus", "report", "--range", "30d", "--daily", "--utc",
+            "argus", "report", "--range", "6m", "--daily", "--utc",
         ])
         .unwrap();
         match cli.command {
             Some(Command::Report(a)) => {
-                assert_eq!(a.range, TimeRange::D30);
+                assert_eq!(a.range, TimeRange::M6);
                 assert!(a.daily);
                 assert!(a.utc);
             }

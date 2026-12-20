@@ -264,7 +264,7 @@ impl Database {
         // Pre-size for one-minute samples to avoid repeated doubling
         // (skipped for unbounded queries such as `start_ts = 0`).
         let span = chrono::Utc::now().timestamp() - start_ts;
-        let hint = if (0..=400 * 86_400).contains(&span) {
+        let hint = if (0..=200 * 86_400).contains(&span) {
             (span / 60 + 16) as usize
         } else {
             0
@@ -422,20 +422,20 @@ mod tests {
     }
 
     #[test]
-    fn test_retention_365_days_cleanup() {
+    fn test_retention_183_days_cleanup() {
         let db = Database::open_in_memory().unwrap();
         let now = 1_750_000_000_i64;
         let day = 86_400_i64;
 
-        let expired = make_sample(now - 366 * day, 1000, 100, 100);
-        let boundary = make_sample(now - 365 * day, 2000, 200, 200);
+        let expired = make_sample(now - 184 * day, 1000, 100, 100);
+        let boundary = make_sample(now - 183 * day, 2000, 200, 200);
         let recent = make_sample(now - 10 * day, 3000, 300, 300);
 
         db.insert_sample(&expired).unwrap();
         db.insert_sample(&boundary).unwrap();
         db.insert_sample(&recent).unwrap();
 
-        let deleted = db.cleanup_retention(now, 365).unwrap();
+        let deleted = db.cleanup_retention(now, 183).unwrap();
         assert_eq!(deleted, 1);
 
         let remaining = db.query_since(0).unwrap();

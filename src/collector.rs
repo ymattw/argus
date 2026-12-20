@@ -18,10 +18,12 @@ use crate::sampler::{
 
 const CLEANUP_EVERY_WRITES: u64 = 1440;
 const BOOT_CAPTURE_MAX_UPTIME_SECS: f64 = 300.0;
-/// Fixed sampling interval and batch size optimized for low CPU and minimal
-/// WAL write amplification (~80% fewer disk writes, <=15 min max crash loss).
+/// Fixed collector parameters optimized for minimal CPU, memory, and disk
+/// writes: 60s sampling, 15-sample batch commits (~80% fewer WAL writes,
+/// <=15 min max crash loss), and 183-day (6-month) retention.
 const SAMPLE_INTERVAL_SECS: u64 = 60;
 const FLUSH_EVERY_SAMPLES: usize = 15;
+const RETENTION_DAYS: u64 = 183;
 
 pub fn should_record_boot_sample(
     uptime_secs: f64,
@@ -128,13 +130,8 @@ fn flush(db: &Database, pending: &mut Vec<Sample>) -> bool {
 
 pub fn run_collector(
     db_path: &Path,
-    retention_days: u64,
     iface_override: Option<&str>,
 ) -> Result<(), String> {
-    if retention_days == 0 {
-        return Err("retention-days must be at least 1 day".to_string());
-    }
-
     let stop = Arc::new(AtomicBool::new(false));
     flag::register(SIGTERM, Arc::clone(&stop))
         .map_err(|e| format!("failed to register SIGTERM handler: {e}"))?;
@@ -224,7 +221,7 @@ pub fn run_collector(
                     writes_since_cleanup += batch;
                     if writes_since_cleanup >= CLEANUP_EVERY_WRITES {
                         if let Err(e) =
-                            db.cleanup_retention(now_ts, retention_days)
+                            db.cleanup_retention(now_ts, RETENTION_DAYS)
                         {
                             eprintln!(
                                 "argus collect: retention cleanup failed: {e}"

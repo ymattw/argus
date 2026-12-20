@@ -17,8 +17,8 @@ pub enum TimeRange {
     D7,
     #[value(name = "30d")]
     D30,
-    #[value(name = "1y")]
-    Y1,
+    #[value(name = "6m")]
+    M6,
 }
 
 impl TimeRange {
@@ -28,7 +28,7 @@ impl TimeRange {
             Self::H24 => "24h",
             Self::D7 => "7d",
             Self::D30 => "30d",
-            Self::Y1 => "1y",
+            Self::M6 => "6m",
         }
     }
 
@@ -38,7 +38,7 @@ impl TimeRange {
             Self::H24 => 86_400,
             Self::D7 => 7 * 86_400,
             Self::D30 => 30 * 86_400,
-            Self::Y1 => 365 * 86_400,
+            Self::M6 => 183 * 86_400,
         }
     }
 
@@ -47,7 +47,7 @@ impl TimeRange {
     }
 
     pub fn is_daily_chart(self) -> bool {
-        matches!(self, Self::D7 | Self::D30 | Self::Y1)
+        matches!(self, Self::D7 | Self::D30 | Self::M6)
     }
 }
 
@@ -488,7 +488,7 @@ fn aggregate_point(
 
 /// Build chart points from historical samples:
 /// - `1h` / `24h`: divide `[start_ts, end_ts]` into `max_buckets` equal buckets.
-/// - `7d` / `30d` / `1y`: aggregate by natural day; if day count exceeds
+/// - `7d` / `30d` / `6m`: aggregate by natural day; if day count exceeds
 ///   `max_buckets`, merge consecutive days into multi-day buckets.
 pub fn build_chart_series(
     samples: &[Sample],

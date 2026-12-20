@@ -377,7 +377,7 @@ impl App {
                 true
             }
             KeyCode::Char('5') => {
-                self.select_range(TimeRange::Y1);
+                self.select_range(TimeRange::M6);
                 true
             }
             KeyCode::Char('l') | KeyCode::Char('L') => {
@@ -578,7 +578,7 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
         ('2', TimeRange::H24),
         ('3', TimeRange::D7),
         ('4', TimeRange::D30),
-        ('5', TimeRange::Y1),
+        ('5', TimeRange::M6),
     ];
 
     let pad = app.host.len().max(5);

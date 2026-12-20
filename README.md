@@ -9,22 +9,23 @@ store, plain-text reporter, and terminal dashboard (TUI).
 - Collects CPU% (with Steal%), Mem%, Swap%, Load1, active TCP connections,
   disk read/write I/O, and network RX/TX rates plus reboot-safe cumulative
   totals.
-- Retains 365 days of 1-minute samples in SQLite3 (WAL mode), committed in
-  15-sample batches.
+- Retains 183 days (6 months) of 1-minute samples in SQLite3 (WAL mode),
+  committed in 15-sample batches.
 - Interactive TUI with 1-second Live view (`0`), historical ranges
-  (`1h / 24h / 7d / 30d / 1y`), P95/Mean toggle, and Braille charts.
+  (`1h / 24h / 7d / 30d / 6m`), P95/Mean toggle, and Braille charts.
 - Plain-text `report` subcommand for quick SSH checks.
 
 ## Usage
 
 ```text
 argus [tui] [--db PATH] [--range RANGE] [--iface IFACE] [--threshold 20] [--utc]
-argus collect [--db PATH] [--retention-days 365] [--iface IFACE]
+argus collect [--db PATH] [--iface IFACE]
 argus report [--db PATH] [--range 7d] [--daily] [--utc]
 ```
 
-The collector uses fixed, optimized values for sampling (60s interval) and
-batch commits (15 samples per transaction).
+The collector uses fixed values optimized for minimal CPU, memory, and disk
+writes: 60s sampling interval, 15-sample batch commit, and 183-day (6-month)
+retention.
 
 Default TUI mode starts in 1-second Live view unless `--range` is provided.
 Default database path is `/opt/argus/metrics.db` (overridable via `--db` or
@@ -33,7 +34,7 @@ Default database path is `/opt/argus/metrics.db` (overridable via `--db` or
 ### TUI Keybindings
 
 - `0`: switch to 1-second Live mode (window scales with terminal width)
-- `1`–`5`: switch history range (`1h`, `24h`, `7d`, `30d`, `1y`)
+- `1`–`5`: switch history range (`1h`, `24h`, `7d`, `30d`, `6m`)
 - `c` / `m` / `d` / `n` (or `Tab`): switch chart metric (`CPU` / `Mem` / `Disk` / `NIC`)
 - `p`: toggle chart aggregation (`P95` / `Mean`, history view)
 - `q` / `Esc`: quit
