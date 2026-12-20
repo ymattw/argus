@@ -229,6 +229,7 @@ pub fn run_collector(
                                 "argus collect: retention cleanup failed: {e}"
                             );
                         }
+                        db.shrink_memory();
                         writes_since_cleanup = 0;
                     }
                 }

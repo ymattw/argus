@@ -80,7 +80,7 @@ impl Database {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
-             PRAGMA cache_size = -2000;",
+             PRAGMA cache_size = -64;",
         )
         .map_err(|e| format!("failed to configure SQLite PRAGMAs: {e}"))?;
         conn.execute_batch(SCHEMA_SQL)
@@ -155,6 +155,11 @@ impl Database {
         }
         tx.commit()
             .map_err(|e| format!("failed to commit samples: {e}"))
+    }
+
+    /// Release unused page-cache memory back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory");
     }
 
     pub fn insert_sample(&self, s: &Sample) -> Result<(), String> {
@@ -400,6 +405,12 @@ mod tests {
         db.insert_samples(&batch).unwrap();
         db.insert_samples(&[]).unwrap();
         assert_eq!(db.query_since(0).unwrap(), batch);
+        db.shrink_memory();
+        let cache_size: i64 = db
+            .conn
+            .query_row("PRAGMA cache_size", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cache_size, -64);
     }
 
     #[test]
