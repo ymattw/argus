@@ -14,8 +14,6 @@ pub fn run_report(
     db_path: &Path,
     range: TimeRange,
     daily: bool,
-    use_utc: bool,
-    threshold: f64,
 ) -> Result<(), String> {
     let db = Database::open_ro(db_path)?;
     let now_ts = Utc::now().timestamp();
@@ -26,7 +24,7 @@ pub fn run_report(
         read_cpu_cores(),
         read_mem_totals_bytes().map(|(m, _)| m),
     );
-    let out = render_report(&host, range, use_utc, threshold, &samples, daily);
+    let out = render_report(&host, range, &samples, daily);
     print!("{out}");
     Ok(())
 }
@@ -47,26 +45,15 @@ fn format_host_spec(
 pub fn render_report(
     host: &str,
     range: TimeRange,
-    use_utc: bool,
-    threshold: f64,
     samples: &[Sample],
     daily: bool,
 ) -> String {
     let s = summarize(samples, range);
-    let tz = if use_utc { "UTC" } else { "Local" };
     let mut out = String::new();
-
-    let cpu_status = if s.count == 0 {
-        "NO DATA"
-    } else if s.cpu.p95 >= threshold {
-        "OK"
-    } else {
-        "LOW"
-    };
 
     let _ = writeln!(
         out,
-        "argus report | host: {host} | range: {range} | tz: {tz} | samples: {}/{} ({:.1}%)",
+        "argus report | host: {host} | range: {range} | samples: {}/{} ({:.1}%)",
         s.count, s.expected, s.completeness_pct
     );
 
@@ -86,7 +73,7 @@ pub fn render_report(
 
     let _ = writeln!(
         out,
-        "CPU P95 status: [{cpu_status}] (threshold: {threshold:.0}%) | Latest Load1: {latest_load} | Latest TCP: {latest_tcp}"
+        "Latest Load1: {latest_load} | Latest TCP: {latest_tcp}"
     );
     let _ = writeln!(out);
     let _ = writeln!(
@@ -97,8 +84,8 @@ pub fn render_report(
     let _ = writeln!(out, "{}", "-".repeat(66));
     let _ = writeln!(
         out,
-        "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%  [{}]",
-        "CPU%", s.cpu.p95, s.cpu.mean, s.cpu.max, cpu_status
+        "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%",
+        "CPU%", s.cpu.p95, s.cpu.mean, s.cpu.max
     );
     let _ = writeln!(
         out,
@@ -163,7 +150,7 @@ pub fn render_report(
     );
 
     if daily {
-        let rows = daily_breakdown(samples, use_utc);
+        let rows = daily_breakdown(samples);
         let _ = writeln!(out);
         let _ = writeln!(
             out,
@@ -206,12 +193,23 @@ pub fn render_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Local, TimeZone};
 
     #[test]
     fn test_render_report_summary_and_daily() {
+        let day1 = Local
+            .with_ymd_and_hms(2024, 1, 1, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let day2 = Local
+            .with_ymd_and_hms(2024, 1, 2, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
         let samples = vec![
             Sample {
-                ts: 1_704_067_260,
+                ts: day1,
                 dt_sec: 60,
                 cpu_bp: 3240,
                 steal_bp: 120,
@@ -225,7 +223,7 @@ mod tests {
                 disk_write_bytes: 2_000_000,
             },
             Sample {
-                ts: 1_704_153_660,
+                ts: day2,
                 dt_sec: 60,
                 cpu_bp: 2100,
                 steal_bp: 80,
@@ -240,10 +238,9 @@ mod tests {
             },
         ];
 
-        let text =
-            render_report("zrh1", TimeRange::D7, true, 20.0, &samples, true);
+        let text = render_report("zrh1", TimeRange::D7, &samples, true);
         assert!(text.contains("host: zrh1"));
-        assert!(text.contains("[OK]"));
+        assert!(text.contains("Latest Load1:"));
         assert!(text.contains("2024-01-01"));
         assert!(text.contains("2024-01-02"));
         assert!(text.contains("Total:"));
@@ -251,7 +248,7 @@ mod tests {
 
     #[test]
     fn test_render_report_empty() {
-        let text = render_report("zrh1", TimeRange::D7, true, 20.0, &[], false);
+        let text = render_report("zrh1", TimeRange::D7, &[], false);
         assert!(text.contains("No samples found"));
     }
 }

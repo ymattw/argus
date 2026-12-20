@@ -345,13 +345,11 @@ pub fn summarize(samples: &[Sample], range: TimeRange) -> Summary {
     }
 }
 
-pub fn sample_date(ts: i64, use_utc: bool) -> NaiveDate {
-    let dt_utc = DateTime::from_timestamp(ts, 0).unwrap_or_default();
-    if use_utc {
-        dt_utc.date_naive()
-    } else {
-        dt_utc.with_timezone(&Local).date_naive()
-    }
+pub fn sample_date(ts: i64) -> NaiveDate {
+    DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&Local)
+        .date_naive()
 }
 
 fn local_ts(naive: NaiveDateTime) -> Option<i64> {
@@ -361,32 +359,23 @@ fn local_ts(naive: NaiveDateTime) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-/// First instant of `date`, handling zones where local midnight is skipped.
-fn day_start_ts(date: NaiveDate, use_utc: bool) -> i64 {
+/// First instant of `date` in local time, handling zones where midnight is
+/// skipped.
+fn day_start_ts(date: NaiveDate) -> i64 {
     let naive = date.and_hms_opt(0, 0, 0).unwrap_or_default();
-    let utc = Utc.from_utc_datetime(&naive).timestamp();
-    if use_utc {
-        return utc;
-    }
     local_ts(naive)
         .or_else(|| local_ts(naive + chrono::Duration::hours(1)))
-        .unwrap_or(utc)
+        .unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp())
 }
 
 /// Split ts-ordered samples into per-day index ranges with one timezone
 /// conversion per day instead of per sample.
-fn day_ranges(
-    samples: &[Sample],
-    use_utc: bool,
-) -> Vec<(NaiveDate, Range<usize>)> {
+fn day_ranges(samples: &[Sample]) -> Vec<(NaiveDate, Range<usize>)> {
     let mut out: Vec<(NaiveDate, Range<usize>)> = Vec::new();
     let mut i = 0;
     while i < samples.len() {
-        let date = sample_date(samples[i].ts, use_utc);
-        let end_ts = date
-            .succ_opt()
-            .map(|d| day_start_ts(d, use_utc))
-            .unwrap_or(i64::MAX);
+        let date = sample_date(samples[i].ts);
+        let end_ts = date.succ_opt().map(day_start_ts).unwrap_or(i64::MAX);
         let start = i;
         i += 1;
         while i < samples.len() && samples[i].ts < end_ts {
@@ -400,10 +389,10 @@ fn day_ranges(
     out
 }
 
-pub fn daily_breakdown(samples: &[Sample], use_utc: bool) -> Vec<DailyRow> {
+pub fn daily_breakdown(samples: &[Sample]) -> Vec<DailyRow> {
     let samples = ensure_sorted(samples);
     let mut buf = Vec::new();
-    day_ranges(&samples, use_utc)
+    day_ranges(&samples)
         .into_iter()
         .map(|(date, r)| {
             let day = &samples[r];
@@ -497,7 +486,6 @@ pub fn build_chart_series(
     start_ts: i64,
     end_ts: i64,
     max_buckets: usize,
-    use_utc: bool,
 ) -> Vec<ChartPoint> {
     if samples.is_empty() {
         return Vec::new();
@@ -507,13 +495,13 @@ pub fn build_chart_series(
     let mut buf = Vec::new();
 
     if range.is_daily_chart() {
-        let days = day_ranges(&samples, use_utc);
+        let days = day_ranges(&samples);
         let group_size = days.len().div_ceil(max_buckets).max(1);
         return days
             .chunks(group_size)
             .map(|chunk| {
                 let r = chunk[0].1.start..chunk[chunk.len() - 1].1.end;
-                let ts = date_to_noon_ts(chunk[chunk.len() / 2].0, use_utc);
+                let ts = date_to_noon_ts(chunk[chunk.len() / 2].0);
                 aggregate_point(ts, &samples[r], mode, &mut buf)
             })
             .collect();
@@ -550,14 +538,9 @@ pub fn build_chart_series(
     points
 }
 
-fn date_to_noon_ts(date: NaiveDate, use_utc: bool) -> i64 {
+fn date_to_noon_ts(date: NaiveDate) -> i64 {
     let naive = date.and_hms_opt(12, 0, 0).unwrap_or_default();
-    if use_utc {
-        Utc.from_utc_datetime(&naive).timestamp()
-    } else {
-        local_ts(naive)
-            .unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp())
-    }
+    local_ts(naive).unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp())
 }
 
 pub fn format_rate_bps(bps: f64) -> String {
@@ -666,27 +649,25 @@ pub fn format_uptime(secs: f64) -> String {
     }
 }
 
-pub fn format_axis_ts(ts: i64, range: TimeRange, use_utc: bool) -> String {
-    let dt_utc = DateTime::from_timestamp(ts, 0).unwrap_or_default();
+pub fn format_axis_ts(ts: i64, range: TimeRange) -> String {
     let fmt = if range.is_daily_chart() {
         "%b %d"
     } else {
         "%H:%M"
     };
-    if use_utc {
-        dt_utc.format(fmt).to_string()
-    } else {
-        dt_utc.with_timezone(&Local).format(fmt).to_string()
-    }
+    DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&Local)
+        .format(fmt)
+        .to_string()
 }
 
-pub fn format_live_ts(ts: i64, use_utc: bool) -> String {
-    let dt_utc = DateTime::from_timestamp(ts, 0).unwrap_or_default();
-    if use_utc {
-        dt_utc.format("%H:%M:%S").to_string()
-    } else {
-        dt_utc.with_timezone(&Local).format("%H:%M:%S").to_string()
-    }
+pub fn format_live_ts(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .unwrap_or_default()
+        .with_timezone(&Local)
+        .format("%H:%M:%S")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -749,11 +730,13 @@ mod tests {
 
     #[test]
     fn test_daily_breakdown_and_multi_day_merge() {
-        // 10 days of samples in UTC
-        let base_ts = 1_704_067_200_i64; // 2024-01-01 00:00:00 UTC
+        // 10 consecutive local days
+        let base_day = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let base_ts = day_start_ts(base_day);
         let mut samples = Vec::new();
         for d in 0..10_i64 {
-            let day_start = base_ts + d * 86_400;
+            let day = base_day + chrono::Duration::days(d);
+            let day_start = day_start_ts(day);
             samples.push(mk(
                 day_start + 3600,
                 60,
@@ -770,7 +753,7 @@ mod tests {
             ));
         }
 
-        let rows = daily_breakdown(&samples, true);
+        let rows = daily_breakdown(&samples);
         assert_eq!(rows.len(), 10);
         assert_eq!(rows[0].samples, 2);
         assert_eq!(rows[0].total_rx_bytes, 300);
@@ -778,7 +761,7 @@ mod tests {
 
         let mut reversed = samples.clone();
         reversed.reverse();
-        assert_eq!(daily_breakdown(&reversed, true), rows);
+        assert_eq!(daily_breakdown(&reversed), rows);
 
         // With max_buckets = 4, 10 days should merge into ceil(10/3) = 4 buckets
         let pts = build_chart_series(
@@ -788,7 +771,6 @@ mod tests {
             base_ts,
             base_ts + 10 * 86_400,
             4,
-            true,
         );
         assert_eq!(pts.len(), 4);
     }
@@ -808,7 +790,6 @@ mod tests {
             start,
             start + 3600,
             6,
-            true,
         );
         // First bucket has 2 samples (P95 = 40.0), last bucket has 1 (25.0)
         assert_eq!(pts.len(), 2);
@@ -833,6 +814,11 @@ mod tests {
         assert_eq!(format_uptime(90_061.0), "1d 1h 1m");
         assert_eq!(format_uptime(3_660.0), "1h 1m");
         assert_eq!(format_uptime(125.0), "2m 5s");
-        assert_eq!(format_live_ts(1_704_067_265, true), "00:01:05");
+        let ts = Local
+            .with_ymd_and_hms(2024, 1, 1, 0, 1, 5)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_live_ts(ts), "00:01:05");
     }
 }

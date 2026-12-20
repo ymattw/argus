@@ -24,9 +24,9 @@ use ratatui::{Frame, Terminal};
 
 use crate::db::{Database, Sample};
 use crate::sampler::{
-    read_cpu_cores, read_hostname, read_live_extras, read_mem_totals_bytes,
-    resolve_iface, CpuTimes, DiskCounters, LiveExtras, NetCounters, ProcReader,
-    RawSnapshot,
+    detect_default_iface, read_cpu_cores, read_hostname, read_live_extras,
+    read_mem_totals_bytes, CpuTimes, DiskCounters, LiveExtras, NetCounters,
+    ProcReader, RawSnapshot,
 };
 use crate::stats::{
     build_chart_series, bytes_rate_unit_scale, format_axis_ts,
@@ -42,7 +42,7 @@ const LIVE_EXTRAS_INTERVAL: Duration = Duration::from_secs(10);
 /// Only this many per-core series are charted, so only parse this many.
 const MAX_CHART_CORES: usize = 8;
 
-type ChartKey = (TimeRange, AggMode, usize, i64, i64, usize, bool);
+type ChartKey = (TimeRange, AggMode, usize, i64, i64, usize);
 
 /// Scale the visible Live window to terminal width (~2s per chart column,
 /// matching Braille's 2 horizontal dots per cell), rounded to whole minutes
@@ -106,7 +106,6 @@ pub struct App {
     pub swap_total_bytes: Option<u64>,
     pub iface: String,
     pub range: TimeRange,
-    pub use_utc: bool,
     pub metric: ChartMetric,
     pub agg_mode: AggMode,
     pub live_mode: bool,
@@ -131,13 +130,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(
-        db_path: PathBuf,
-        initial_range: Option<TimeRange>,
-        iface_override: Option<String>,
-        use_utc: bool,
-    ) -> Self {
-        let range = initial_range.unwrap_or(TimeRange::D7);
+    pub fn new(db_path: PathBuf) -> Self {
+        let range = TimeRange::D7;
         let host = read_hostname();
         let cpu_cores = read_cpu_cores();
         let (mem_total_bytes, swap_total_bytes) = match read_mem_totals_bytes()
@@ -145,7 +139,7 @@ impl App {
             Some((m, s)) => (Some(m), Some(s)),
             None => (None, None),
         };
-        let iface_res = resolve_iface(iface_override.as_deref());
+        let iface_res = detect_default_iface();
         let iface = iface_res
             .as_ref()
             .cloned()
@@ -159,7 +153,6 @@ impl App {
             swap_total_bytes,
             iface,
             range,
-            use_utc,
             metric: ChartMetric::Cpu,
             agg_mode: AggMode::P95,
             live_mode: false,
@@ -178,11 +171,9 @@ impl App {
             needs_clear: false,
             should_quit: false,
         };
-        if initial_range.is_some() {
-            app.reload_history();
-        } else if let Err(e) = iface_res {
+        if let Err(e) = iface_res {
             app.fail(format!(
-                "{e}\nFix: specify a network interface with --iface <IFACE>"
+                "{e}\nFix: check default network route in /proc/net/route"
             ));
         } else {
             app.enter_live();
@@ -229,7 +220,7 @@ impl App {
                 Err(e) => {
                     self.live_prev = None;
                     self.fail(format!(
-                        "failed to read live metrics: {e}\nFix: check /proc access or specify --iface <IFACE>"
+                        "failed to read live metrics: {e}\nFix: check /proc access and default network route"
                     ));
                     return;
                 }
@@ -243,7 +234,7 @@ impl App {
             (Err(e), _) | (_, Err(e)) => {
                 self.live_prev = None;
                 self.fail(format!(
-                    "failed to read live metrics: {e}\nFix: check /proc access or specify --iface <IFACE>"
+                    "failed to read live metrics: {e}\nFix: check /proc access and default network route"
                 ));
             }
         }
@@ -468,19 +459,8 @@ impl Drop for TerminalGuard {
     }
 }
 
-pub fn run_tui(
-    db_path: &Path,
-    initial_range: Option<TimeRange>,
-    iface_override: Option<String>,
-    _threshold: f64,
-    use_utc: bool,
-) -> Result<(), String> {
-    let mut app = App::new(
-        db_path.to_path_buf(),
-        initial_range,
-        iface_override,
-        use_utc,
-    );
+pub fn run_tui(db_path: &Path) -> Result<(), String> {
+    let mut app = App::new(db_path.to_path_buf());
     if let Some(err) = app.fatal_error.take() {
         return Err(err);
     }
@@ -964,7 +944,6 @@ fn draw_live_chart(
     let x_labels = build_live_x_labels(
         x_min.round() as i64,
         x_max.round() as i64,
-        app.use_utc,
         area.width,
     );
     let series_graph = if vis.len() == 1 {
@@ -1170,7 +1149,6 @@ fn draw_history_chart(
         app.window_start_ts,
         app.window_end_ts,
         app.samples.len(),
-        app.use_utc,
     );
     let mut cache = app.chart_cache.borrow_mut();
     if cache.as_ref().map(|(k, _)| k) != Some(&key) {
@@ -1181,7 +1159,6 @@ fn draw_history_chart(
             app.window_start_ts,
             app.window_end_ts,
             max_buckets,
-            app.use_utc,
         );
         *cache = Some((key, pts));
     }
@@ -1203,13 +1180,8 @@ fn draw_history_chart(
         x_max = x_min + 60.0;
     }
     let x_bounds = [x_min, x_max];
-    let x_labels = build_time_x_labels(
-        x_min as i64,
-        x_max as i64,
-        app.range,
-        app.use_utc,
-        area.width,
-    );
+    let x_labels =
+        build_time_x_labels(x_min as i64, x_max as i64, app.range, area.width);
     let series_graph = if points.len() == 1 {
         GraphType::Scatter
     } else {
@@ -1539,7 +1511,6 @@ fn net_y_labels(
 fn build_live_x_labels(
     start_ts: i64,
     end_ts: i64,
-    use_utc: bool,
     width: u16,
 ) -> Vec<Span<'static>> {
     let count = if width >= 70 { 5 } else { 3 };
@@ -1548,7 +1519,7 @@ fn build_live_x_labels(
         .map(|i| {
             let ts = start_ts
                 + ((i as f64 / (count - 1) as f64) * span).round() as i64;
-            Span::raw(format_live_ts(ts, use_utc))
+            Span::raw(format_live_ts(ts))
         })
         .collect()
 }
@@ -1557,7 +1528,6 @@ fn build_time_x_labels(
     start_ts: i64,
     end_ts: i64,
     range: TimeRange,
-    use_utc: bool,
     width: u16,
 ) -> Vec<Span<'static>> {
     let count = if width >= 100 {
@@ -1572,7 +1542,7 @@ fn build_time_x_labels(
         .map(|i| {
             let ts = start_ts
                 + ((i as f64 / (count - 1) as f64) * span).round() as i64;
-            Span::raw(format_axis_ts(ts, range, use_utc))
+            Span::raw(format_axis_ts(ts, range))
         })
         .collect()
 }
@@ -1609,7 +1579,6 @@ mod tests {
             swap_total_bytes: Some(483 * 1024 * 1024),
             iface: "ens3".to_string(),
             range: TimeRange::D7,
-            use_utc: true,
             metric: ChartMetric::Cpu,
             agg_mode: AggMode::P95,
             live_mode: false,
@@ -1717,12 +1686,9 @@ mod tests {
 
     #[test]
     fn test_missing_db_sets_fatal_error_and_quits() {
-        let app = App::new(
-            PathBuf::from("/nonexistent/argus_missing_99999.db"),
-            Some(TimeRange::D7),
-            Some("eth0".to_string()),
-            true,
-        );
+        let mut app = sample_app();
+        app.db_path = PathBuf::from("/nonexistent/argus_missing_99999.db");
+        app.reload_history();
         assert!(app.should_quit);
         let err = app.fatal_error.expect("expected fatal_error");
         assert!(err.contains("not found"));

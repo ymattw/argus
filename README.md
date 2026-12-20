@@ -1,14 +1,14 @@
 # argus
 
-Lightweight single-binary Linux system metrics collector, SQLite3 history
-store, plain-text reporter, and terminal dashboard (TUI).
+Lightweight single-binary Linux system metrics collector, SQLite3 history store,
+plain-text reporter, and terminal dashboard (TUI).
 
 ## Features
 
-- Pure `/proc` sampling with zero external runtime dependencies or ports.
-- Collects CPU% (with Steal%), Mem%, Swap%, Load1, active TCP connections,
-  disk read/write I/O, and network RX/TX rates plus reboot-safe cumulative
-  totals.
+- Pure `/proc` and `/sys` sampling with zero external runtime dependencies or
+  ports.
+- Collects CPU% (with Steal%), Mem%, Swap%, Load1, active TCP connections, disk
+  read/write I/O, and network RX/TX rates plus reboot-safe cumulative totals.
 - Retains 183 days (6 months) of 1-minute samples in SQLite3 (WAL mode),
   committed in 15-sample batches.
 - Interactive TUI with 1-second Live view (`0`), historical ranges
@@ -18,24 +18,26 @@ store, plain-text reporter, and terminal dashboard (TUI).
 ## Usage
 
 ```text
-argus [tui] [--db PATH] [--range RANGE] [--iface IFACE] [--threshold 20] [--utc]
-argus collect [--db PATH] [--iface IFACE]
-argus report [--db PATH] [--range 7d] [--daily] [--utc]
+argus [tui] [--db PATH]
+argus collect [--db PATH]
+argus report [--db PATH] [--range 7d] [--daily]
 ```
 
 The collector uses fixed values optimized for minimal CPU, memory, and disk
 writes: 60s sampling interval, 15-sample batch commit, and 183-day (6-month)
-retention.
+retention. The network interface is auto-detected from `/proc/net/route`, and
+timestamps always use the server's local timezone.
 
-Default TUI mode starts in 1-second Live view unless `--range` is provided.
-Default database path is `/opt/argus/metrics.db` (overridable via `--db` or
-`ARGUS_DB`).
+The TUI starts in 1-second Live view; press `1`–`5` to switch to historical
+ranges. The default database path is `/opt/argus/metrics.db` (overridable via
+`--db` or `ARGUS_DB`).
 
 ### TUI Keybindings
 
 - `0`: switch to 1-second Live mode (window scales with terminal width)
 - `1`–`5`: switch history range (`1h`, `24h`, `7d`, `30d`, `6m`)
-- `c` / `m` / `d` / `n` (or `Tab`): switch chart metric (`CPU` / `Mem` / `Disk` / `NIC`)
+- `c` / `m` / `d` / `n` (or `Tab`): switch chart metric
+  (`CPU` / `Mem` / `Disk` / `NIC`)
 - `p`: toggle chart aggregation (`P95` / `Mean`, history view)
 - `q` / `Esc`: quit
 
@@ -52,18 +54,20 @@ make check         # fmt, clippy, and unit tests
 
 Download the latest release tarball (supports Linux `x86_64` and `aarch64`),
 extract it, and run `install.sh`. This installs the binary and SQLite database
-under `/opt/argus`, symlinks `/usr/local/bin/argus`, configures
-`argus.service`, and preserves existing metrics data on upgrades:
+under `/opt/argus`, symlinks `/usr/local/bin/argus`, configures `argus.service`,
+and preserves existing metrics data on upgrades:
 
 ```sh
-curl -fsSLO https://github.com/ymattw/argus/releases/latest/download/argus-linux-$(uname -m).tar.gz
-tar -xzf argus-linux-$(uname -m).tar.gz
+url="https://github.com/ymattw/argus/releases/latest/download/argus-linux-$(uname -m).tar.gz"
+curl -fsSL "$url" | tar -xzf -
 cd argus-linux-$(uname -m) && sudo ./install.sh
 ```
 
 Any non-root user can run `argus` in Live view. To view historical data or
-`argus report` without `sudo`, add the user to group `adm`:
+`argus report` without `sudo`, add the user to group `adm` (run `newgrp adm` to
+apply in the current shell without re-logging in):
 
 ```sh
-sudo usermod -aG adm <user>
+sudo usermod -aG adm "$USER"
+newgrp adm
 ```

@@ -12,8 +12,8 @@ use signal_hook::low_level::pipe as sig_pipe;
 
 use crate::db::{Database, Sample};
 use crate::sampler::{
-    read_uptime_secs, resolve_iface, CpuTimes, DiskCounters, InstantMetrics,
-    NetCounters, ProcReader, RawSnapshot,
+    detect_default_iface, read_uptime_secs, CpuTimes, DiskCounters,
+    InstantMetrics, NetCounters, ProcReader, RawSnapshot,
 };
 
 const CLEANUP_EVERY_WRITES: u64 = 1440;
@@ -128,10 +128,7 @@ fn flush(db: &Database, pending: &mut Vec<Sample>) -> bool {
     }
 }
 
-pub fn run_collector(
-    db_path: &Path,
-    iface_override: Option<&str>,
-) -> Result<(), String> {
+pub fn run_collector(db_path: &Path) -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
     flag::register(SIGTERM, Arc::clone(&stop))
         .map_err(|e| format!("failed to register SIGTERM handler: {e}"))?;
@@ -154,7 +151,7 @@ pub fn run_collector(
     sig_pipe::register(SIGINT, sig_tx2)
         .map_err(|e| format!("failed to register SIGINT pipe: {e}"))?;
 
-    let iface = resolve_iface(iface_override)?;
+    let iface = detect_default_iface()?;
     let db = Database::open_rw(db_path)?;
     let mut reader = ProcReader::new(&iface, 0)?;
 

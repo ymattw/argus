@@ -380,13 +380,6 @@ pub fn detect_default_iface() -> Result<String, String> {
     })
 }
 
-pub fn resolve_iface(override_iface: Option<&str>) -> Result<String, String> {
-    match override_iface {
-        Some(iface) if !iface.trim().is_empty() => Ok(iface.trim().to_string()),
-        _ => detect_default_iface(),
-    }
-}
-
 pub fn is_whole_disk(name: &str) -> bool {
     for prefix in ["sd", "vd", "hd", "xvd"] {
         if let Some(rest) = name.strip_prefix(prefix) {

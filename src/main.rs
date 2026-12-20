@@ -43,22 +43,6 @@ struct TuiArgs {
     /// Path to SQLite metrics database
     #[arg(long, env = "ARGUS_DB", default_value = DEFAULT_DB_PATH)]
     db: PathBuf,
-
-    /// Open directly in history view for this range (default: Live mode)
-    #[arg(long, value_enum)]
-    range: Option<TimeRange>,
-
-    /// Network interface override (default: auto-detect from /proc/net/route)
-    #[arg(long)]
-    iface: Option<String>,
-
-    /// CPU P95 threshold percentage for OK/LOW highlight
-    #[arg(long, default_value_t = 20.0)]
-    threshold: f64,
-
-    /// Display timestamps and daily grouping in UTC instead of local time
-    #[arg(long)]
-    utc: bool,
 }
 
 #[derive(Debug, Args)]
@@ -66,10 +50,6 @@ struct CollectArgs {
     /// Path to SQLite metrics database
     #[arg(long, env = "ARGUS_DB", default_value = DEFAULT_DB_PATH)]
     db: PathBuf,
-
-    /// Network interface override (default: auto-detect from /proc/net/route)
-    #[arg(long)]
-    iface: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -85,43 +65,17 @@ struct ReportArgs {
     /// Include per-day P95 and total traffic breakdown
     #[arg(long)]
     daily: bool,
-
-    /// Group and display dates in UTC instead of local time
-    #[arg(long)]
-    utc: bool,
-
-    /// CPU P95 threshold percentage for OK/LOW status
-    #[arg(long, default_value_t = 20.0)]
-    threshold: f64,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        None => tui::run_tui(
-            &cli.tui.db,
-            cli.tui.range,
-            cli.tui.iface,
-            cli.tui.threshold,
-            cli.tui.utc,
-        ),
-        Some(Command::Tui(args)) => tui::run_tui(
-            &args.db,
-            args.range,
-            args.iface,
-            args.threshold,
-            args.utc,
-        ),
-        Some(Command::Collect(args)) => {
-            collector::run_collector(&args.db, args.iface.as_deref())
+        None => tui::run_tui(&cli.tui.db),
+        Some(Command::Tui(args)) => tui::run_tui(&args.db),
+        Some(Command::Collect(args)) => collector::run_collector(&args.db),
+        Some(Command::Report(args)) => {
+            report::run_report(&args.db, args.range, args.daily)
         }
-        Some(Command::Report(args)) => report::run_report(
-            &args.db,
-            args.range,
-            args.daily,
-            args.utc,
-            args.threshold,
-        ),
     };
 
     match result {
@@ -141,49 +95,30 @@ mod tests {
     fn test_cli_default_tui_and_subcommands() {
         let cli = Cli::try_parse_from(["argus"]).unwrap();
         assert!(cli.command.is_none());
-        assert_eq!(cli.tui.range, None);
-        assert_eq!(cli.tui.threshold, 20.0);
+        assert_eq!(cli.tui.db, PathBuf::from(DEFAULT_DB_PATH));
 
-        let cli = Cli::try_parse_from([
-            "argus",
-            "--range",
-            "24h",
-            "--threshold",
-            "15",
-            "--utc",
-        ])
-        .unwrap();
+        let cli = Cli::try_parse_from(["argus", "--db", "/tmp/a.db"]).unwrap();
         assert!(cli.command.is_none());
-        assert_eq!(cli.tui.range, Some(TimeRange::H24));
-        assert_eq!(cli.tui.threshold, 15.0);
-        assert!(cli.tui.utc);
+        assert_eq!(cli.tui.db, PathBuf::from("/tmp/a.db"));
 
-        let cli = Cli::try_parse_from([
-            "argus",
-            "collect",
-            "--db",
-            "/tmp/test.db",
-            "--iface",
-            "ens3",
-        ])
-        .unwrap();
+        let cli =
+            Cli::try_parse_from(["argus", "collect", "--db", "/tmp/test.db"])
+                .unwrap();
         match cli.command {
             Some(Command::Collect(a)) => {
                 assert_eq!(a.db, PathBuf::from("/tmp/test.db"));
-                assert_eq!(a.iface.as_deref(), Some("ens3"));
             }
             _ => panic!("expected collect subcommand"),
         }
 
         let cli = Cli::try_parse_from([
-            "argus", "report", "--range", "6m", "--daily", "--utc",
+            "argus", "report", "--range", "6m", "--daily",
         ])
         .unwrap();
         match cli.command {
             Some(Command::Report(a)) => {
                 assert_eq!(a.range, TimeRange::M6);
                 assert!(a.daily);
-                assert!(a.utc);
             }
             _ => panic!("expected report subcommand"),
         }
