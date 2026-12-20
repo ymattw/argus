@@ -8,6 +8,7 @@ use chrono::Utc;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
     LeaveAlternateScreen,
@@ -452,10 +453,21 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let bottom = self
+            .terminal
+            .size()
+            .map(|s| s.height.saturating_sub(1))
+            .unwrap_or(0);
+        // Move below the rendered frame before leaving the alternate screen so
+        // terminals with alternate-screen disabled don't overwrite the border.
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            MoveTo(0, bottom),
+            Print("\r\n"),
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
-        let _ =
-            execute!(self.terminal.backend_mut(), Show, LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
     }
 }
 
@@ -470,6 +482,9 @@ pub fn run_tui(db_path: &Path) -> Result<(), String> {
 
     let loop_res = run_event_loop(&mut guard.terminal, &mut app);
     drop(guard);
+    if loop_res.is_err() || app.fatal_error.is_some() {
+        eprintln!();
+    }
     loop_res.map_err(|e| format!("terminal error: {e}"))?;
     if let Some(err) = app.fatal_error.take() {
         return Err(err);

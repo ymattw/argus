@@ -287,7 +287,7 @@ fn check_ro_access(path: &Path) -> Result<(), String> {
                 path.display()
             ),
             ErrorKind::PermissionDenied => format!(
-                "permission denied reading '{}'\nFix: add your user to group 'adm' and re-login:\n  sudo usermod -aG adm $USER",
+                "permission denied reading '{}'\nFix: add your user to group 'adm':\n  sudo usermod -aG adm \"$USER\"\n  newgrp adm",
                 path.display()
             ),
             _ => format!("cannot open '{}': {e}", path.display()),
@@ -300,7 +300,7 @@ fn check_ro_access(path: &Path) -> Result<(), String> {
         if let Err(e) = OpenOptions::new().read(true).write(true).open(&shm) {
             if e.kind() == ErrorKind::PermissionDenied {
                 return Err(format!(
-                    "permission denied on WAL index '{}'\nFix: add your user to group 'adm' and re-login:\n  sudo usermod -aG adm $USER",
+                    "permission denied on WAL index '{}'\nFix: add your user to group 'adm':\n  sudo usermod -aG adm \"$USER\"\n  newgrp adm",
                     shm.display()
                 ));
             }
