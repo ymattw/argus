@@ -261,7 +261,15 @@ impl Database {
             })
             .map_err(|e| format!("failed to query samples: {e}"))?;
 
-        let mut samples = Vec::new();
+        // Pre-size for one-minute samples to avoid repeated doubling
+        // (skipped for unbounded queries such as `start_ts = 0`).
+        let span = chrono::Utc::now().timestamp() - start_ts;
+        let hint = if (0..=400 * 86_400).contains(&span) {
+            (span / 60 + 16) as usize
+        } else {
+            0
+        };
+        let mut samples = Vec::with_capacity(hint);
         for row in rows {
             samples.push(
                 row.map_err(|e| format!("failed to decode sample: {e}"))?,

@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::fmt;
+use std::ops::Range;
 
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use clap::ValueEnum;
 
 use crate::db::Sample;
@@ -159,45 +160,123 @@ pub fn disk_write_bps(s: &Sample) -> f64 {
     s.disk_write_bytes as f64 / s.dt_sec.max(1) as f64
 }
 
-/// Nearest-rank 95th percentile: idx = ceil(0.95 * n) - 1.
-pub fn percentile_p95(values: &[f64]) -> f64 {
+fn p95_idx(n: usize) -> usize {
+    ((0.95 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1)
+}
+
+/// Nearest-rank P95 via in-place O(n) selection (reorders `values`).
+fn p95_in_place(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let idx = ((0.95 * n as f64).ceil() as usize)
-        .saturating_sub(1)
-        .min(n - 1);
-    sorted[idx]
+    let idx = p95_idx(values.len());
+    *values.select_nth_unstable_by(idx, |a, b| a.total_cmp(b)).1
 }
 
-pub fn compute_stats(values: &[f64]) -> StatValues {
+/// Nearest-rank 95th percentile: idx = ceil(0.95 * n) - 1.
+#[cfg(test)]
+pub fn percentile_p95(values: &[f64]) -> f64 {
+    p95_in_place(&mut values.to_vec())
+}
+
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        0.0
+    } else {
+        values.iter().sum::<f64>() / values.len() as f64
+    }
+}
+
+fn stats_in_place(values: &mut [f64]) -> StatValues {
     if values.is_empty() {
         return StatValues::default();
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let idx = ((0.95 * n as f64).ceil() as usize)
-        .saturating_sub(1)
-        .min(n - 1);
-    let sum: f64 = sorted.iter().sum();
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     StatValues {
-        p95: sorted[idx],
-        mean: sum / n as f64,
-        max: sorted[n - 1],
+        mean: mean(values),
+        max,
+        p95: p95_in_place(values),
     }
 }
 
-fn aggregate_slice(values: &[f64], mode: AggMode) -> f64 {
-    if values.is_empty() {
-        return 0.0;
+/// Refill the reusable scratch buffer with one metric of `samples`.
+fn fill<'a>(
+    buf: &'a mut Vec<f64>,
+    samples: &[Sample],
+    f: fn(&Sample) -> f64,
+) -> &'a mut [f64] {
+    buf.clear();
+    buf.extend(samples.iter().map(f));
+    buf
+}
+
+fn cpu_pct(s: &Sample) -> f64 {
+    f64::from(s.cpu_bp) / 100.0
+}
+fn steal_pct(s: &Sample) -> f64 {
+    f64::from(s.steal_bp) / 100.0
+}
+fn mem_pct(s: &Sample) -> f64 {
+    f64::from(s.mem_bp) / 100.0
+}
+fn swap_pct(s: &Sample) -> f64 {
+    f64::from(s.swap_bp) / 100.0
+}
+fn load1(s: &Sample) -> f64 {
+    s.load1_x100 as f64 / 100.0
+}
+fn tcp_conns(s: &Sample) -> f64 {
+    s.tcp_conns as f64
+}
+
+#[derive(Default)]
+struct Totals {
+    rx: u64,
+    tx: u64,
+    dr: u64,
+    dw: u64,
+    dt: u64,
+}
+
+impl Totals {
+    fn of(samples: &[Sample]) -> Self {
+        let mut t = Self::default();
+        for s in samples {
+            t.rx = t.rx.saturating_add(s.rx_bytes);
+            t.tx = t.tx.saturating_add(s.tx_bytes);
+            t.dr = t.dr.saturating_add(s.disk_read_bytes);
+            t.dw = t.dw.saturating_add(s.disk_write_bytes);
+            t.dt = t.dt.saturating_add(s.dt_sec.max(1) as u64);
+        }
+        t
     }
-    match mode {
-        AggMode::P95 => percentile_p95(values),
-        AggMode::Mean => values.iter().sum::<f64>() / values.len() as f64,
+
+    /// Time-weighted mean (rx bps, tx bps, read B/s, write B/s).
+    fn mean_rates(&self) -> Option<(f64, f64, f64, f64)> {
+        if self.dt == 0 {
+            return None;
+        }
+        let dt = self.dt as f64;
+        Some((
+            self.rx as f64 * 8.0 / dt,
+            self.tx as f64 * 8.0 / dt,
+            self.dr as f64 / dt,
+            self.dw as f64 / dt,
+        ))
+    }
+}
+
+/// Samples from the DB are already ordered by ts; only sort if a caller
+/// passes unordered data.
+fn ensure_sorted(samples: &[Sample]) -> Cow<'_, [Sample]> {
+    if samples.windows(2).all(|w| w[0].ts <= w[1].ts) {
+        Cow::Borrowed(samples)
+    } else {
+        let mut v = samples.to_vec();
+        v.sort_by_key(|s| s.ts);
+        Cow::Owned(v)
     }
 }
 
@@ -219,49 +298,27 @@ pub fn summarize(samples: &[Sample], range: TimeRange) -> Summary {
         };
     }
 
-    let mut cpu = Vec::with_capacity(count);
-    let mut steal = Vec::with_capacity(count);
-    let mut mem = Vec::with_capacity(count);
-    let mut swap = Vec::with_capacity(count);
-    let mut load1 = Vec::with_capacity(count);
-    let mut tcp = Vec::with_capacity(count);
-    let mut rx_rates = Vec::with_capacity(count);
-    let mut tx_rates = Vec::with_capacity(count);
-    let mut dr_rates = Vec::with_capacity(count);
-    let mut dw_rates = Vec::with_capacity(count);
-    let mut total_rx: u64 = 0;
-    let mut total_tx: u64 = 0;
-    let mut total_dr: u64 = 0;
-    let mut total_dw: u64 = 0;
-    let mut total_dt: u64 = 0;
+    // One scratch buffer reused for every metric keeps peak memory at
+    // n * 8 bytes instead of n * 80.
+    let mut buf = Vec::with_capacity(count);
+    let mut st = |f| stats_in_place(fill(&mut buf, samples, f));
+    let cpu = st(cpu_pct);
+    let steal = st(steal_pct);
+    let mem = st(mem_pct);
+    let swap = st(swap_pct);
+    let load1_s = st(load1);
+    let tcp = st(tcp_conns);
+    let mut rx_stats = st(rx_rate_bps);
+    let mut tx_stats = st(tx_rate_bps);
+    let mut dr_stats = st(disk_read_bps);
+    let mut dw_stats = st(disk_write_bps);
 
-    for s in samples {
-        cpu.push(f64::from(s.cpu_bp) / 100.0);
-        steal.push(f64::from(s.steal_bp) / 100.0);
-        mem.push(f64::from(s.mem_bp) / 100.0);
-        swap.push(f64::from(s.swap_bp) / 100.0);
-        load1.push(s.load1_x100 as f64 / 100.0);
-        tcp.push(s.tcp_conns as f64);
-        rx_rates.push(rx_rate_bps(s));
-        tx_rates.push(tx_rate_bps(s));
-        dr_rates.push(disk_read_bps(s));
-        dw_rates.push(disk_write_bps(s));
-        total_rx = total_rx.saturating_add(s.rx_bytes);
-        total_tx = total_tx.saturating_add(s.tx_bytes);
-        total_dr = total_dr.saturating_add(s.disk_read_bytes);
-        total_dw = total_dw.saturating_add(s.disk_write_bytes);
-        total_dt = total_dt.saturating_add(s.dt_sec.max(1) as u64);
-    }
-
-    let mut rx_stats = compute_stats(&rx_rates);
-    let mut tx_stats = compute_stats(&tx_rates);
-    let mut dr_stats = compute_stats(&dr_rates);
-    let mut dw_stats = compute_stats(&dw_rates);
-    if total_dt > 0 {
-        rx_stats.mean = total_rx as f64 * 8.0 / total_dt as f64;
-        tx_stats.mean = total_tx as f64 * 8.0 / total_dt as f64;
-        dr_stats.mean = total_dr as f64 / total_dt as f64;
-        dw_stats.mean = total_dw as f64 / total_dt as f64;
+    let t = Totals::of(samples);
+    if let Some((rx, tx, dr, dw)) = t.mean_rates() {
+        rx_stats.mean = rx;
+        tx_stats.mean = tx;
+        dr_stats.mean = dr;
+        dw_stats.mean = dw;
     }
 
     let latest = samples.last();
@@ -269,20 +326,20 @@ pub fn summarize(samples: &[Sample], range: TimeRange) -> Summary {
         count,
         expected,
         completeness_pct,
-        cpu: compute_stats(&cpu),
-        steal: compute_stats(&steal),
-        mem: compute_stats(&mem),
-        swap: compute_stats(&swap),
-        load1: compute_stats(&load1),
-        tcp_conns: compute_stats(&tcp),
+        cpu,
+        steal,
+        mem,
+        swap,
+        load1: load1_s,
+        tcp_conns: tcp,
         rx_bps: rx_stats,
         tx_bps: tx_stats,
-        total_rx_bytes: total_rx,
-        total_tx_bytes: total_tx,
+        total_rx_bytes: t.rx,
+        total_tx_bytes: t.tx,
         disk_read_bps: dr_stats,
         disk_write_bps: dw_stats,
-        total_disk_read_bytes: total_dr,
-        total_disk_write_bytes: total_dw,
+        total_disk_read_bytes: t.dr,
+        total_disk_write_bytes: t.dw,
         latest_load1: latest.map(|s| s.load1_x100 as f64 / 100.0),
         latest_tcp_conns: latest.map(|s| s.tcp_conns),
     }
@@ -297,143 +354,131 @@ pub fn sample_date(ts: i64, use_utc: bool) -> NaiveDate {
     }
 }
 
-pub fn daily_breakdown(samples: &[Sample], use_utc: bool) -> Vec<DailyRow> {
-    let mut groups: BTreeMap<NaiveDate, Vec<&Sample>> = BTreeMap::new();
-    for s in samples {
-        let day = sample_date(s.ts, use_utc);
-        groups.entry(day).or_default().push(s);
+fn local_ts(naive: NaiveDateTime) -> Option<i64> {
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp())
+}
+
+/// First instant of `date`, handling zones where local midnight is skipped.
+fn day_start_ts(date: NaiveDate, use_utc: bool) -> i64 {
+    let naive = date.and_hms_opt(0, 0, 0).unwrap_or_default();
+    let utc = Utc.from_utc_datetime(&naive).timestamp();
+    if use_utc {
+        return utc;
     }
+    local_ts(naive)
+        .or_else(|| local_ts(naive + chrono::Duration::hours(1)))
+        .unwrap_or(utc)
+}
 
-    groups
+/// Split ts-ordered samples into per-day index ranges with one timezone
+/// conversion per day instead of per sample.
+fn day_ranges(
+    samples: &[Sample],
+    use_utc: bool,
+) -> Vec<(NaiveDate, Range<usize>)> {
+    let mut out: Vec<(NaiveDate, Range<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < samples.len() {
+        let date = sample_date(samples[i].ts, use_utc);
+        let end_ts = date
+            .succ_opt()
+            .map(|d| day_start_ts(d, use_utc))
+            .unwrap_or(i64::MAX);
+        let start = i;
+        i += 1;
+        while i < samples.len() && samples[i].ts < end_ts {
+            i += 1;
+        }
+        match out.last_mut() {
+            Some((d, r)) if *d == date => r.end = i,
+            _ => out.push((date, start..i)),
+        }
+    }
+    out
+}
+
+pub fn daily_breakdown(samples: &[Sample], use_utc: bool) -> Vec<DailyRow> {
+    let samples = ensure_sorted(samples);
+    let mut buf = Vec::new();
+    day_ranges(&samples, use_utc)
         .into_iter()
-        .map(|(date, day_samples)| {
-            let n = day_samples.len();
-            let mut cpu = Vec::with_capacity(n);
-            let mut steal = Vec::with_capacity(n);
-            let mut mem = Vec::with_capacity(n);
-            let mut swap = Vec::with_capacity(n);
-            let mut rx_rates = Vec::with_capacity(n);
-            let mut tx_rates = Vec::with_capacity(n);
-            let mut dr_rates = Vec::with_capacity(n);
-            let mut dw_rates = Vec::with_capacity(n);
-            let mut total_rx: u64 = 0;
-            let mut total_tx: u64 = 0;
-            let mut total_dr: u64 = 0;
-            let mut total_dw: u64 = 0;
-            let mut total_dt: u64 = 0;
-
-            for s in day_samples {
-                cpu.push(f64::from(s.cpu_bp) / 100.0);
-                steal.push(f64::from(s.steal_bp) / 100.0);
-                mem.push(f64::from(s.mem_bp) / 100.0);
-                swap.push(f64::from(s.swap_bp) / 100.0);
-                rx_rates.push(rx_rate_bps(s));
-                tx_rates.push(tx_rate_bps(s));
-                dr_rates.push(disk_read_bps(s));
-                dw_rates.push(disk_write_bps(s));
-                total_rx = total_rx.saturating_add(s.rx_bytes);
-                total_tx = total_tx.saturating_add(s.tx_bytes);
-                total_dr = total_dr.saturating_add(s.disk_read_bytes);
-                total_dw = total_dw.saturating_add(s.disk_write_bytes);
-                total_dt = total_dt.saturating_add(s.dt_sec.max(1) as u64);
-            }
-
-            let cpu_s = compute_stats(&cpu);
-            let mem_s = compute_stats(&mem);
-            let rx_s = compute_stats(&rx_rates);
-            let tx_s = compute_stats(&tx_rates);
-            let rx_mean = if total_dt > 0 {
-                total_rx as f64 * 8.0 / total_dt as f64
-            } else {
-                rx_s.mean
-            };
-            let tx_mean = if total_dt > 0 {
-                total_tx as f64 * 8.0 / total_dt as f64
-            } else {
-                tx_s.mean
+        .map(|(date, r)| {
+            let day = &samples[r];
+            let t = Totals::of(day);
+            let mut st = |f| stats_in_place(fill(&mut buf, day, f));
+            let cpu_s = st(cpu_pct);
+            let steal_s = st(steal_pct);
+            let mem_s = st(mem_pct);
+            let swap_s = st(swap_pct);
+            let rx_s = st(rx_rate_bps);
+            let tx_s = st(tx_rate_bps);
+            let dr_s = st(disk_read_bps);
+            let dw_s = st(disk_write_bps);
+            let (rx_mean, tx_mean) = match t.mean_rates() {
+                Some((rx, tx, _, _)) => (rx, tx),
+                None => (rx_s.mean, tx_s.mean),
             };
 
             DailyRow {
                 date,
-                samples: n,
+                samples: day.len(),
                 cpu_p95: cpu_s.p95,
                 cpu_mean: cpu_s.mean,
-                steal_p95: percentile_p95(&steal),
+                steal_p95: steal_s.p95,
                 mem_p95: mem_s.p95,
                 mem_mean: mem_s.mean,
-                swap_p95: percentile_p95(&swap),
+                swap_p95: swap_s.p95,
                 rx_bps_p95: rx_s.p95,
                 rx_bps_mean: rx_mean,
                 tx_bps_p95: tx_s.p95,
                 tx_bps_mean: tx_mean,
-                total_rx_bytes: total_rx,
-                total_tx_bytes: total_tx,
-                disk_read_bps_p95: percentile_p95(&dr_rates),
-                disk_write_bps_p95: percentile_p95(&dw_rates),
-                total_disk_read_bytes: total_dr,
-                total_disk_write_bytes: total_dw,
+                total_rx_bytes: t.rx,
+                total_tx_bytes: t.tx,
+                disk_read_bps_p95: dr_s.p95,
+                disk_write_bps_p95: dw_s.p95,
+                total_disk_read_bytes: t.dr,
+                total_disk_write_bytes: t.dw,
             }
         })
         .collect()
 }
 
-fn aggregate_point(ts: i64, samples: &[&Sample], mode: AggMode) -> ChartPoint {
-    let n = samples.len();
-    let mut cpu = Vec::with_capacity(n);
-    let mut mem = Vec::with_capacity(n);
-    let mut swap = Vec::with_capacity(n);
-    let mut rx_rates = Vec::with_capacity(n);
-    let mut tx_rates = Vec::with_capacity(n);
-    let mut dr_rates = Vec::with_capacity(n);
-    let mut dw_rates = Vec::with_capacity(n);
-    let mut total_rx: u64 = 0;
-    let mut total_tx: u64 = 0;
-    let mut total_dr: u64 = 0;
-    let mut total_dw: u64 = 0;
-    let mut total_dt: u64 = 0;
-
-    for s in samples {
-        cpu.push(f64::from(s.cpu_bp) / 100.0);
-        mem.push(f64::from(s.mem_bp) / 100.0);
-        swap.push(f64::from(s.swap_bp) / 100.0);
-        rx_rates.push(rx_rate_bps(s));
-        tx_rates.push(tx_rate_bps(s));
-        dr_rates.push(disk_read_bps(s));
-        dw_rates.push(disk_write_bps(s));
-        total_rx = total_rx.saturating_add(s.rx_bytes);
-        total_tx = total_tx.saturating_add(s.tx_bytes);
-        total_dr = total_dr.saturating_add(s.disk_read_bytes);
-        total_dw = total_dw.saturating_add(s.disk_write_bytes);
-        total_dt = total_dt.saturating_add(s.dt_sec.max(1) as u64);
-    }
-
-    let (rx_bps, tx_bps, disk_read_bps, disk_write_bps) = match mode {
-        AggMode::P95 => (
-            percentile_p95(&rx_rates),
-            percentile_p95(&tx_rates),
-            percentile_p95(&dr_rates),
-            percentile_p95(&dw_rates),
-        ),
-        AggMode::Mean if total_dt > 0 => (
-            total_rx as f64 * 8.0 / total_dt as f64,
-            total_tx as f64 * 8.0 / total_dt as f64,
-            total_dr as f64 / total_dt as f64,
-            total_dw as f64 / total_dt as f64,
-        ),
-        AggMode::Mean => (
-            aggregate_slice(&rx_rates, mode),
-            aggregate_slice(&tx_rates, mode),
-            aggregate_slice(&dr_rates, mode),
-            aggregate_slice(&dw_rates, mode),
-        ),
+fn aggregate_point(
+    ts: i64,
+    samples: &[Sample],
+    mode: AggMode,
+    buf: &mut Vec<f64>,
+) -> ChartPoint {
+    let mut agg = |f| {
+        let v = fill(buf, samples, f);
+        match mode {
+            AggMode::P95 => p95_in_place(v),
+            AggMode::Mean => mean(v),
+        }
     };
+    let cpu = agg(cpu_pct);
+    let mem = agg(mem_pct);
+    let swap = agg(swap_pct);
+    let (rx_bps, tx_bps, disk_read_bps, disk_write_bps) =
+        match (mode, Totals::of(samples).mean_rates()) {
+            (AggMode::Mean, Some(r)) => r,
+            _ => (
+                agg(rx_rate_bps),
+                agg(tx_rate_bps),
+                agg(self::disk_read_bps),
+                agg(self::disk_write_bps),
+            ),
+        };
 
     ChartPoint {
         x: ts as f64,
         ts,
-        cpu: aggregate_slice(&cpu, mode),
-        mem: aggregate_slice(&mem, mode),
-        swap: aggregate_slice(&swap, mode),
+        cpu,
+        mem,
+        swap,
         rx_bps,
         tx_bps,
         disk_read_bps,
@@ -457,58 +502,50 @@ pub fn build_chart_series(
     if samples.is_empty() {
         return Vec::new();
     }
+    let samples = ensure_sorted(samples);
     let max_buckets = max_buckets.max(1);
+    let mut buf = Vec::new();
 
     if range.is_daily_chart() {
-        let mut by_day: BTreeMap<NaiveDate, Vec<&Sample>> = BTreeMap::new();
-        for s in samples {
-            by_day
-                .entry(sample_date(s.ts, use_utc))
-                .or_default()
-                .push(s);
-        }
-        let days: Vec<(NaiveDate, Vec<&Sample>)> = by_day.into_iter().collect();
+        let days = day_ranges(&samples, use_utc);
         let group_size = days.len().div_ceil(max_buckets).max(1);
-        let mut points = Vec::with_capacity(days.len().div_ceil(group_size));
-
-        for chunk in days.chunks(group_size) {
-            let mut merged: Vec<&Sample> = Vec::new();
-            for (_, day_samples) in chunk {
-                merged.extend_from_slice(day_samples);
-            }
-            if merged.is_empty() {
-                continue;
-            }
-            let mid_day = chunk[chunk.len() / 2].0;
-            let ts = date_to_noon_ts(mid_day, use_utc);
-            points.push(aggregate_point(ts, &merged, mode));
-        }
-        return points;
+        return days
+            .chunks(group_size)
+            .map(|chunk| {
+                let r = chunk[0].1.start..chunk[chunk.len() - 1].1.end;
+                let ts = date_to_noon_ts(chunk[chunk.len() / 2].0, use_utc);
+                aggregate_point(ts, &samples[r], mode, &mut buf)
+            })
+            .collect();
     }
 
     let span = (end_ts - start_ts).max(1);
     let bucket_count = max_buckets.min(span as usize).max(1);
-    let mut buckets: Vec<Vec<&Sample>> = vec![Vec::new(); bucket_count];
+    let bucket_of = |ts: i64| {
+        let rel = (ts - start_ts).clamp(0, span);
+        (((rel as u128 * bucket_count as u128) / span as u128) as usize)
+            .min(bucket_count - 1)
+    };
 
-    for s in samples {
-        let rel = (s.ts - start_ts).clamp(0, span);
-        let mut idx =
-            ((rel as u128 * bucket_count as u128) / span as u128) as usize;
-        if idx >= bucket_count {
-            idx = bucket_count - 1;
-        }
-        buckets[idx].push(s);
-    }
-
+    // Ordered samples map to non-decreasing buckets: aggregate each run.
     let mut points = Vec::new();
-    for (i, bucket) in buckets.into_iter().enumerate() {
-        if bucket.is_empty() {
-            continue;
+    let mut start = 0;
+    while start < samples.len() {
+        let idx = bucket_of(samples[start].ts);
+        let mut end = start + 1;
+        while end < samples.len() && bucket_of(samples[end].ts) == idx {
+            end += 1;
         }
-        let bucket_center = start_ts
-            + (((i as f64 + 0.5) / bucket_count as f64) * span as f64).round()
+        let center = start_ts
+            + (((idx as f64 + 0.5) / bucket_count as f64) * span as f64).round()
                 as i64;
-        points.push(aggregate_point(bucket_center, &bucket, mode));
+        points.push(aggregate_point(
+            center,
+            &samples[start..end],
+            mode,
+            &mut buf,
+        ));
+        start = end;
     }
     points
 }
@@ -518,10 +555,7 @@ fn date_to_noon_ts(date: NaiveDate, use_utc: bool) -> i64 {
     if use_utc {
         Utc.from_utc_datetime(&naive).timestamp()
     } else {
-        Local
-            .from_local_datetime(&naive)
-            .earliest()
-            .map(|dt| dt.timestamp())
+        local_ts(naive)
             .unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp())
     }
 }
@@ -741,6 +775,10 @@ mod tests {
         assert_eq!(rows[0].samples, 2);
         assert_eq!(rows[0].total_rx_bytes, 300);
         assert_eq!(rows[0].cpu_p95, 6.0);
+
+        let mut reversed = samples.clone();
+        reversed.reverse();
+        assert_eq!(daily_breakdown(&reversed, true), rows);
 
         // With max_buckets = 4, 10 days should merge into ceil(10/3) = 4 buckets
         let pts = build_chart_series(
