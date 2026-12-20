@@ -22,6 +22,9 @@ pub enum TimeRange {
 }
 
 impl TimeRange {
+    pub const ALL: [Self; 5] =
+        [Self::H1, Self::H24, Self::D7, Self::D30, Self::M6];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::H1 => "1h",
@@ -42,11 +45,11 @@ impl TimeRange {
         }
     }
 
-    pub fn expected_samples(self) -> usize {
+    fn expected_samples(self) -> usize {
         (self.duration_secs() / 60) as usize
     }
 
-    pub fn is_daily_chart(self) -> bool {
+    fn is_daily_chart(self) -> bool {
         matches!(self, Self::D7 | Self::D30 | Self::M6)
     }
 }
@@ -134,7 +137,6 @@ pub struct DailyRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartPoint {
     pub x: f64,
-    pub ts: i64,
     pub cpu: f64,
     pub mem: f64,
     pub swap: f64,
@@ -144,19 +146,19 @@ pub struct ChartPoint {
     pub disk_write_bps: f64,
 }
 
-pub fn rx_rate_bps(s: &Sample) -> f64 {
+fn rx_rate_bps(s: &Sample) -> f64 {
     s.rx_bytes as f64 * 8.0 / s.dt_sec.max(1) as f64
 }
 
-pub fn tx_rate_bps(s: &Sample) -> f64 {
+fn tx_rate_bps(s: &Sample) -> f64 {
     s.tx_bytes as f64 * 8.0 / s.dt_sec.max(1) as f64
 }
 
-pub fn disk_read_bps(s: &Sample) -> f64 {
+fn disk_read_bps(s: &Sample) -> f64 {
     s.disk_read_bytes as f64 / s.dt_sec.max(1) as f64
 }
 
-pub fn disk_write_bps(s: &Sample) -> f64 {
+fn disk_write_bps(s: &Sample) -> f64 {
     s.disk_write_bytes as f64 / s.dt_sec.max(1) as f64
 }
 
@@ -177,7 +179,7 @@ fn p95_in_place(values: &mut [f64]) -> f64 {
 
 /// Nearest-rank 95th percentile: idx = ceil(0.95 * n) - 1.
 #[cfg(test)]
-pub fn percentile_p95(values: &[f64]) -> f64 {
+fn percentile_p95(values: &[f64]) -> f64 {
     p95_in_place(&mut values.to_vec())
 }
 
@@ -345,11 +347,14 @@ pub fn summarize(samples: &[Sample], range: TimeRange) -> Summary {
     }
 }
 
-pub fn sample_date(ts: i64) -> NaiveDate {
+fn local_datetime(ts: i64) -> DateTime<Local> {
     DateTime::from_timestamp(ts, 0)
         .unwrap_or_default()
         .with_timezone(&Local)
-        .date_naive()
+}
+
+fn sample_date(ts: i64) -> NaiveDate {
+    local_datetime(ts).date_naive()
 }
 
 fn local_ts(naive: NaiveDateTime) -> Option<i64> {
@@ -464,7 +469,6 @@ fn aggregate_point(
 
     ChartPoint {
         x: ts as f64,
-        ts,
         cpu,
         mem,
         swap,
@@ -543,82 +547,71 @@ fn date_to_noon_ts(date: NaiveDate) -> i64 {
     local_ts(naive).unwrap_or_else(|| Utc.from_utc_datetime(&naive).timestamp())
 }
 
-pub fn format_rate_bps(bps: f64) -> String {
-    let v = bps.max(0.0);
-    if v >= 1_000_000_000.0 {
-        format!("{:.2} Gbps", v / 1_000_000_000.0)
-    } else if v >= 1_000_000.0 {
-        format!("{:.1} Mbps", v / 1_000_000.0)
-    } else if v >= 1_000.0 {
-        format!("{:.1} Kbps", v / 1_000.0)
-    } else {
-        format!("{:.0} bps", v)
+const BIT_RATE_UNITS: [(f64, &str); 4] = [
+    (1_000_000_000.0, "Gbps"),
+    (1_000_000.0, "Mbps"),
+    (1_000.0, "Kbps"),
+    (1.0, "bps"),
+];
+
+const BYTE_RATE_UNITS: [(f64, &str); 4] = [
+    (1024.0 * 1024.0 * 1024.0, "GiB/s"),
+    (1024.0 * 1024.0, "MiB/s"),
+    (1024.0, "KiB/s"),
+    (1.0, "B/s"),
+];
+
+const BYTE_UNITS: [(f64, &str); 5] = [
+    (1024.0 * 1024.0 * 1024.0 * 1024.0, "TiB"),
+    (1024.0 * 1024.0 * 1024.0, "GiB"),
+    (1024.0 * 1024.0, "MiB"),
+    (1024.0, "KiB"),
+    (1.0, "B"),
+];
+
+fn pick_unit_scale(
+    val: f64,
+    units: &[(f64, &'static str)],
+) -> (f64, &'static str) {
+    for &(scale, unit) in units {
+        if val >= scale {
+            return (scale, unit);
+        }
     }
+    units[units.len() - 1]
+}
+
+fn format_scaled(val: f64, units: &[(f64, &'static str)]) -> String {
+    let v = val.max(0.0);
+    let (scale, unit) = pick_unit_scale(v, units);
+    let scaled = v / scale;
+    if scale >= units[0].0 {
+        format!("{scaled:.2} {unit}")
+    } else if scale > 1.0 {
+        format!("{scaled:.1} {unit}")
+    } else {
+        format!("{scaled:.0} {unit}")
+    }
+}
+
+pub fn format_rate_bps(bps: f64) -> String {
+    format_scaled(bps, &BIT_RATE_UNITS)
 }
 
 pub fn rate_unit_scale(max_bps: f64) -> (f64, &'static str) {
-    if max_bps >= 1_000_000_000.0 {
-        (1_000_000_000.0, "Gbps")
-    } else if max_bps >= 1_000_000.0 {
-        (1_000_000.0, "Mbps")
-    } else if max_bps >= 1_000.0 {
-        (1_000.0, "Kbps")
-    } else {
-        (1.0, "bps")
-    }
+    pick_unit_scale(max_bps, &BIT_RATE_UNITS)
 }
 
 pub fn format_bytes_rate(bytes_per_sec: f64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-
-    let v = bytes_per_sec.max(0.0);
-    if v >= GIB {
-        format!("{:.2} GiB/s", v / GIB)
-    } else if v >= MIB {
-        format!("{:.1} MiB/s", v / MIB)
-    } else if v >= KIB {
-        format!("{:.1} KiB/s", v / KIB)
-    } else {
-        format!("{:.0} B/s", v)
-    }
+    format_scaled(bytes_per_sec, &BYTE_RATE_UNITS)
 }
 
 pub fn bytes_rate_unit_scale(max_bps: f64) -> (f64, &'static str) {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-
-    if max_bps >= GIB {
-        (GIB, "GiB/s")
-    } else if max_bps >= MIB {
-        (MIB, "MiB/s")
-    } else if max_bps >= KIB {
-        (KIB, "KiB/s")
-    } else {
-        (1.0, "B/s")
-    }
+    pick_unit_scale(max_bps, &BYTE_RATE_UNITS)
 }
 
 pub fn format_bytes_iec(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    const TIB: f64 = GIB * 1024.0;
-
-    let b = bytes as f64;
-    if b >= TIB {
-        format!("{:.2} TiB", b / TIB)
-    } else if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
-    }
+    format_scaled(bytes as f64, &BYTE_UNITS)
 }
 
 pub fn format_mem_total(bytes: u64) -> String {
@@ -655,19 +648,11 @@ pub fn format_axis_ts(ts: i64, range: TimeRange) -> String {
     } else {
         "%H:%M"
     };
-    DateTime::from_timestamp(ts, 0)
-        .unwrap_or_default()
-        .with_timezone(&Local)
-        .format(fmt)
-        .to_string()
+    local_datetime(ts).format(fmt).to_string()
 }
 
 pub fn format_live_ts(ts: i64) -> String {
-    DateTime::from_timestamp(ts, 0)
-        .unwrap_or_default()
-        .with_timezone(&Local)
-        .format("%H:%M:%S")
-        .to_string()
+    local_datetime(ts).format("%H:%M:%S").to_string()
 }
 
 #[cfg(test)]
@@ -807,6 +792,7 @@ mod tests {
         assert_eq!(format_bytes_iec(512), "512 B");
         assert_eq!(format_bytes_iec(2048), "2.0 KiB");
         assert_eq!(format_bytes_iec(65_713_000_000), "61.2 GiB");
+        assert_eq!(format_bytes_iec(1024_u64.pow(4)), "1.00 TiB");
         assert_eq!(format_mem_total(966 * 1024 * 1024), "966 MiB");
         assert_eq!(format_mem_total(2 * 1024 * 1024 * 1024), "2.0 GiB");
         assert_eq!(format_mem_total(16 * 1024 * 1024 * 1024), "16 GiB");

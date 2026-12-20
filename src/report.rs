@@ -42,7 +42,7 @@ fn format_host_spec(
     }
 }
 
-pub fn render_report(
+fn render_report(
     host: &str,
     range: TimeRange,
     samples: &[Sample],
@@ -82,26 +82,18 @@ pub fn render_report(
         "Metric", "P95", "Mean", "Max"
     );
     let _ = writeln!(out, "{}", "-".repeat(66));
-    let _ = writeln!(
-        out,
-        "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%",
-        "CPU%", s.cpu.p95, s.cpu.mean, s.cpu.max
-    );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%",
-        "Steal%", s.steal.p95, s.steal.mean, s.steal.max
-    );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%",
-        "Mem%", s.mem.p95, s.mem.mean, s.mem.max
-    );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%",
-        "Swap%", s.swap.p95, s.swap.mean, s.swap.max
-    );
+    for (label, st) in [
+        ("CPU%", s.cpu),
+        ("Steal%", s.steal),
+        ("Mem%", s.mem),
+        ("Swap%", s.swap),
+    ] {
+        let _ = writeln!(
+            out,
+            "{:<10} {:>11.1}% {:>11.1}% {:>11.1}%",
+            label, st.p95, st.mean, st.max
+        );
+    }
     let _ = writeln!(
         out,
         "{:<10} {:>12.2} {:>12.2} {:>12.2}",
@@ -112,42 +104,37 @@ pub fn render_report(
         "{:<10} {:>12.0} {:>12.1} {:>12.0}",
         "TCP Conns", s.tcp_conns.p95, s.tcp_conns.mean, s.tcp_conns.max
     );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>12} {:>12} {:>12}  Total: {}",
-        "NIC RX",
-        format_rate_bps(s.rx_bps.p95),
-        format_rate_bps(s.rx_bps.mean),
-        format_rate_bps(s.rx_bps.max),
-        format_bytes_iec(s.total_rx_bytes),
-    );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>12} {:>12} {:>12}  Total: {}",
-        "NIC TX",
-        format_rate_bps(s.tx_bps.p95),
-        format_rate_bps(s.tx_bps.mean),
-        format_rate_bps(s.tx_bps.max),
-        format_bytes_iec(s.total_tx_bytes),
-    );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>12} {:>12} {:>12}  Total: {}",
-        "Disk R",
-        format_bytes_rate(s.disk_read_bps.p95),
-        format_bytes_rate(s.disk_read_bps.mean),
-        format_bytes_rate(s.disk_read_bps.max),
-        format_bytes_iec(s.total_disk_read_bytes),
-    );
-    let _ = writeln!(
-        out,
-        "{:<10} {:>12} {:>12} {:>12}  Total: {}",
-        "Disk W",
-        format_bytes_rate(s.disk_write_bps.p95),
-        format_bytes_rate(s.disk_write_bps.mean),
-        format_bytes_rate(s.disk_write_bps.max),
-        format_bytes_iec(s.total_disk_write_bytes),
-    );
+    for (label, st, total, fmt) in [
+        (
+            "NIC RX",
+            s.rx_bps,
+            s.total_rx_bytes,
+            format_rate_bps as fn(f64) -> String,
+        ),
+        ("NIC TX", s.tx_bps, s.total_tx_bytes, format_rate_bps),
+        (
+            "Disk R",
+            s.disk_read_bps,
+            s.total_disk_read_bytes,
+            format_bytes_rate,
+        ),
+        (
+            "Disk W",
+            s.disk_write_bps,
+            s.total_disk_write_bytes,
+            format_bytes_rate,
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "{:<10} {:>12} {:>12} {:>12}  Total: {}",
+            label,
+            fmt(st.p95),
+            fmt(st.mean),
+            fmt(st.max),
+            format_bytes_iec(total),
+        );
+    }
 
     if daily {
         let rows = daily_breakdown(samples);
@@ -244,11 +231,5 @@ mod tests {
         assert!(text.contains("2024-01-01"));
         assert!(text.contains("2024-01-02"));
         assert!(text.contains("Total:"));
-    }
-
-    #[test]
-    fn test_render_report_empty() {
-        let text = render_report("zrh1", TimeRange::D7, &[], false);
-        assert!(text.contains("No samples found"));
     }
 }

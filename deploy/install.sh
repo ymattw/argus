@@ -42,5 +42,6 @@ systemctl enable argus
 systemctl restart argus
 
 echo "Service status: $(systemctl is-active argus)"
-echo "Note: to view history/report as a non-root user, add them to '${SERVICE_GROUP}':"
+echo "Note: for non-root history/report access, add the user to '${SERVICE_GROUP}'"
+echo "and run 'newgrp ${SERVICE_GROUP}' in their shell:"
 echo "  sudo usermod -aG ${SERVICE_GROUP} <user>"
