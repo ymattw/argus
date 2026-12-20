@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OpenFlags};
 
@@ -55,15 +57,12 @@ impl Database {
     }
 
     pub fn open_ro<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let path = path.as_ref();
+        check_ro_access(path)?;
         let flags =
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn =
-            Connection::open_with_flags(path.as_ref(), flags).map_err(|e| {
-                format!(
-                    "failed to open db '{}' read-only: {e}",
-                    path.as_ref().display()
-                )
-            })?;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|e| format_ro_error(path, &e))?;
         Self::configure_ro(&conn)?;
         Ok(Self { conn })
     }
@@ -253,6 +252,40 @@ impl Database {
     }
 }
 
+fn check_ro_access(path: &Path) -> Result<(), String> {
+    if let Err(e) = File::open(path) {
+        return Err(match e.kind() {
+            ErrorKind::NotFound => format!(
+                "database '{}' not found\nFix: start the collector service or pass --db PATH:\n  sudo systemctl enable --now argus",
+                path.display()
+            ),
+            ErrorKind::PermissionDenied => format!(
+                "permission denied reading '{}'\nFix: add your user to group 'adm' and re-login:\n  sudo usermod -aG adm $USER",
+                path.display()
+            ),
+            _ => format!("cannot open '{}': {e}", path.display()),
+        });
+    }
+
+    let mut shm = PathBuf::from(path.as_os_str());
+    shm.as_mut_os_string().push("-shm");
+    if shm.exists() {
+        if let Err(e) = OpenOptions::new().read(true).write(true).open(&shm) {
+            if e.kind() == ErrorKind::PermissionDenied {
+                return Err(format!(
+                    "permission denied on WAL index '{}'\nFix: add your user to group 'adm' and re-login:\n  sudo usermod -aG adm $USER",
+                    shm.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_ro_error(path: &Path, err: &rusqlite::Error) -> String {
+    format!("failed to open db '{}' read-only: {err}", path.display())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +423,13 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn test_open_ro_missing_db_message() {
+        let err = Database::open_ro("/nonexistent/argus_missing_12345.db")
+            .err()
+            .expect("expected error for missing db");
+        assert!(err.contains("not found"));
     }
 }

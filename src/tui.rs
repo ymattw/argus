@@ -117,7 +117,7 @@ pub struct App {
     pub last_live_tick: Instant,
     pub last_extras_tick: Instant,
 
-    pub status_msg: Option<String>,
+    pub fatal_error: Option<String>,
     pub needs_clear: bool,
     pub should_quit: bool,
 }
@@ -137,7 +137,10 @@ impl App {
             Some((m, s)) => (Some(m), Some(s)),
             None => (None, None),
         };
-        let iface = resolve_iface(iface_override.as_deref())
+        let iface_res = resolve_iface(iface_override.as_deref());
+        let iface = iface_res
+            .as_ref()
+            .cloned()
             .unwrap_or_else(|_| "unknown".to_string());
         let now_ts = Utc::now().timestamp();
         let mut app = Self {
@@ -161,16 +164,25 @@ impl App {
             live_extras: read_live_extras(),
             last_live_tick: Instant::now(),
             last_extras_tick: Instant::now(),
-            status_msg: None,
+            fatal_error: None,
             needs_clear: false,
             should_quit: false,
         };
         if initial_range.is_some() {
             app.reload_history();
+        } else if let Err(e) = iface_res {
+            app.fail(format!(
+                "{e}\nFix: specify a network interface with --iface <IFACE>"
+            ));
         } else {
             app.enter_live();
         }
         app
+    }
+
+    fn fail(&mut self, err: String) {
+        self.fatal_error = Some(err);
+        self.should_quit = true;
     }
 
     pub fn reload_history(&mut self) {
@@ -185,12 +197,11 @@ impl App {
             Ok(rows) => {
                 self.summary = summarize(&rows, self.range);
                 self.samples = rows;
-                self.status_msg = None;
             }
             Err(e) => {
                 self.samples.clear();
                 self.summary = summarize(&[], self.range);
-                self.status_msg = Some(e);
+                self.fail(e);
             }
         }
     }
@@ -201,14 +212,15 @@ impl App {
         self.live_extras = read_live_extras();
         self.last_live_tick = Instant::now();
         self.last_extras_tick = Instant::now();
-        match read_raw_snapshot(&self.iface) {
-            Ok(snap) => {
+        match (read_raw_snapshot(&self.iface), read_instant_metrics()) {
+            (Ok(snap), Ok(_)) => {
                 self.live_prev = Some((snap, Instant::now()));
-                self.status_msg = None;
             }
-            Err(e) => {
+            (Err(e), _) | (_, Err(e)) => {
                 self.live_prev = None;
-                self.status_msg = Some(format!("Live unavailable: {e}"));
+                self.fail(format!(
+                    "failed to read live metrics: {e}\nFix: check /proc access or specify --iface <IFACE>"
+                ));
             }
         }
     }
@@ -228,14 +240,7 @@ impl App {
 
         let (prev_snap, prev_inst) = match &self.live_prev {
             Some((snap, inst)) => (snap, *inst),
-            None => {
-                if let Ok(snap) = read_raw_snapshot(&self.iface) {
-                    self.live_prev = Some((snap, Instant::now()));
-                    self.status_msg = None;
-                    return true;
-                }
-                return false;
-            }
+            None => return false,
         };
 
         let now_inst = Instant::now();
@@ -276,11 +281,10 @@ impl App {
                 }
                 self.live_points.push_back(pt);
                 self.live_prev = Some((curr_snap, now_inst));
-                self.status_msg = None;
                 true
             }
             (Err(e), _) | (_, Err(e)) => {
-                self.status_msg = Some(format!("Live read error: {e}"));
+                self.fail(format!("live sampling error: {e}"));
                 true
             }
         }
@@ -446,11 +450,20 @@ pub fn run_tui(
         iface_override,
         use_utc,
     );
+    if let Some(err) = app.fatal_error.take() {
+        return Err(err);
+    }
+
     let mut guard = TerminalGuard::enter()
         .map_err(|e| format!("failed to initialize terminal: {e}"))?;
 
-    run_event_loop(&mut guard.terminal, &mut app)
-        .map_err(|e| format!("terminal error: {e}"))
+    let loop_res = run_event_loop(&mut guard.terminal, &mut app);
+    drop(guard);
+    loop_res.map_err(|e| format!("terminal error: {e}"))?;
+    if let Some(err) = app.fatal_error.take() {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn run_event_loop<B: Backend>(
@@ -460,6 +473,9 @@ fn run_event_loop<B: Backend>(
     let mut dirty = true;
     while !app.should_quit {
         if app.poll_live() {
+            if app.should_quit {
+                break;
+            }
             dirty = true;
         }
         if dirty {
@@ -607,17 +623,10 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
         parts.push(format!("zram: {zram:.1}x"));
     }
 
-    let mut line2 = vec![
+    let line2 = vec![
         Span::raw(format!("{:<pad$} | ", app.host)),
         Span::raw(parts.join(" | ")),
     ];
-    if let Some(msg) = &app.status_msg {
-        line2.push(Span::raw(" | "));
-        line2.push(Span::styled(
-            msg.as_str(),
-            Style::default().fg(Color::Yellow),
-        ));
-    }
 
     let header = Paragraph::new(vec![Line::from(line1), Line::from(line2)])
         .block(Block::default().borders(Borders::ALL));
@@ -1574,7 +1583,7 @@ mod tests {
             },
             last_live_tick: Instant::now(),
             last_extras_tick: Instant::now(),
-            status_msg: None,
+            fatal_error: None,
             needs_clear: false,
             should_quit: false,
         }
@@ -1656,5 +1665,19 @@ mod tests {
         assert_eq!(live_window_secs(120), 240);
         assert_eq!(live_window_secs(185), 360);
         assert_eq!(live_window_secs(600), LIVE_MAX_CAPACITY);
+    }
+
+    #[test]
+    fn test_missing_db_sets_fatal_error_and_quits() {
+        let app = App::new(
+            PathBuf::from("/nonexistent/argus_missing_99999.db"),
+            Some(TimeRange::D7),
+            Some("eth0".to_string()),
+            true,
+        );
+        assert!(app.should_quit);
+        let err = app.fatal_error.expect("expected fatal_error");
+        assert!(err.contains("not found"));
+        assert!(err.contains("Fix:"));
     }
 }
