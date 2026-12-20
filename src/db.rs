@@ -143,6 +143,20 @@ impl Database {
         Ok(())
     }
 
+    /// Insert samples in a single transaction so a batch costs one WAL
+    /// commit instead of one per row.
+    pub fn insert_samples(&self, samples: &[Sample]) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("failed to begin transaction: {e}"))?;
+        for s in samples {
+            self.insert_sample(s)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("failed to commit samples: {e}"))
+    }
+
     pub fn insert_sample(&self, s: &Sample) -> Result<(), String> {
         let rx = i64::try_from(s.rx_bytes).unwrap_or(i64::MAX);
         let tx = i64::try_from(s.tx_bytes).unwrap_or(i64::MAX);
@@ -375,6 +389,17 @@ mod tests {
 
         let recent = db.query_since(1_700_000_030).unwrap();
         assert_eq!(recent, vec![s2]);
+    }
+
+    #[test]
+    fn test_insert_samples_batch() {
+        let db = Database::open_in_memory().unwrap();
+        let batch: Vec<Sample> = (0..15)
+            .map(|i| make_sample(1_700_000_000 + i * 60, 1000, 10, 20))
+            .collect();
+        db.insert_samples(&batch).unwrap();
+        db.insert_samples(&[]).unwrap();
+        assert_eq!(db.query_since(0).unwrap(), batch);
     }
 
     #[test]

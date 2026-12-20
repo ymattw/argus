@@ -67,10 +67,6 @@ struct CollectArgs {
     #[arg(long, env = "ARGUS_DB", default_value = DEFAULT_DB_PATH)]
     db: PathBuf,
 
-    /// Sampling interval in seconds
-    #[arg(long, default_value_t = 60)]
-    interval: u64,
-
     /// Number of days to retain historical samples
     #[arg(long, default_value_t = 365)]
     retention_days: u64,
@@ -122,7 +118,6 @@ fn main() -> ExitCode {
         ),
         Some(Command::Collect(args)) => collector::run_collector(
             &args.db,
-            args.interval,
             args.retention_days,
             args.iface.as_deref(),
         ),
@@ -174,8 +169,6 @@ mod tests {
             "collect",
             "--db",
             "/tmp/test.db",
-            "--interval",
-            "30",
             "--retention-days",
             "90",
             "--iface",
@@ -185,7 +178,6 @@ mod tests {
         match cli.command {
             Some(Command::Collect(a)) => {
                 assert_eq!(a.db, PathBuf::from("/tmp/test.db"));
-                assert_eq!(a.interval, 30);
                 assert_eq!(a.retention_days, 90);
                 assert_eq!(a.iface.as_deref(), Some("ens3"));
             }

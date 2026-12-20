@@ -9,7 +9,8 @@ store, plain-text reporter, and terminal dashboard (TUI).
 - Collects CPU% (with Steal%), Mem%, Swap%, Load1, active TCP connections,
   disk read/write I/O, and network RX/TX rates plus reboot-safe cumulative
   totals.
-- Retains 365 days of 1-minute samples in SQLite3 (WAL mode).
+- Retains 365 days of 1-minute samples in SQLite3 (WAL mode), committed in
+  15-sample batches.
 - Interactive TUI with 1-second Live view (`0`), historical ranges
   (`1h / 24h / 7d / 30d / 1y`), P95/Mean toggle, and Braille charts.
 - Plain-text `report` subcommand for quick SSH checks.
@@ -18,9 +19,12 @@ store, plain-text reporter, and terminal dashboard (TUI).
 
 ```text
 argus [tui] [--db PATH] [--range RANGE] [--iface IFACE] [--threshold 20] [--utc]
-argus collect [--db PATH] [--interval 60] [--retention-days 365] [--iface IFACE]
+argus collect [--db PATH] [--retention-days 365] [--iface IFACE]
 argus report [--db PATH] [--range 7d] [--daily] [--utc]
 ```
+
+The collector uses fixed, optimized values for sampling (60s interval) and
+batch commits (15 samples per transaction).
 
 Default TUI mode starts in 1-second Live view unless `--range` is provided.
 Default database path is `/opt/argus/metrics.db` (overridable via `--db` or
