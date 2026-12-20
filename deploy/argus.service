@@ -1,0 +1,23 @@
+[Unit]
+Description=Argus lightweight local system metrics collector
+After=network-online.target
+
+[Service]
+Type=simple
+User=argus
+Group=adm
+WorkingDirectory=/opt/argus
+ReadWritePaths=/opt/argus
+UMask=0007
+ExecStart=/opt/argus/argus collect --db /opt/argus/metrics.db
+Restart=on-failure
+RestartSec=5s
+Nice=10
+MemoryMax=32M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

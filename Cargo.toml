@@ -1,0 +1,21 @@
+[package]
+name = "argus"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight local Linux system metrics collector and TUI"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.28"
+libc = "0.2"
+ratatui = "0.29"
+rusqlite = { version = "0.32", features = ["bundled"] }
+signal-hook = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
