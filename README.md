@@ -10,7 +10,7 @@ store, plain-text reporter, and terminal dashboard (TUI).
   disk read/write I/O, and network RX/TX rates plus reboot-safe cumulative
   totals.
 - Retains 365 days of 1-minute samples in SQLite3 (WAL mode).
-- Interactive TUI with 1-second Live view (`L`), historical ranges
+- Interactive TUI with 1-second Live view (`0`), historical ranges
   (`1h / 24h / 7d / 30d / 1y`), P95/Mean toggle, and Braille charts.
 - Plain-text `report` subcommand for quick SSH checks.
 
@@ -45,15 +45,20 @@ make check         # fmt, clippy, and unit tests
 
 ## systemd Deployment
 
-Download the release tarball (`argus-linux-amd64.tar.gz` or
-`argus-linux-arm64.tar.gz`), extract it, and run `install.sh`. This installs
-the binary and SQLite database under `/opt/argus`, symlinks
-`/usr/local/bin/argus`, configures `argus.service` with `adm` group access
-(so members can run `argus` without `sudo`), and safely preserves existing
-metrics data on upgrades:
+Download the latest release tarball (supports Linux `x86_64` and `aarch64`),
+extract it, and run `install.sh`. This installs the binary and SQLite database
+under `/opt/argus`, symlinks `/usr/local/bin/argus`, configures
+`argus.service`, and preserves existing metrics data on upgrades:
 
 ```sh
-tar -xzf argus-linux-amd64.tar.gz
-cd argus-linux-amd64
-sudo ./install.sh
+curl -fsSLO https://github.com/ymattw/argus/releases/latest/download/argus-linux-$(uname -m).tar.gz
+tar -xzf argus-linux-$(uname -m).tar.gz
+cd argus-linux-$(uname -m) && sudo ./install.sh
+```
+
+Any non-root user can run `argus` in Live view. To view historical data or
+`argus report` without `sudo`, add the user to group `adm`:
+
+```sh
+sudo usermod -aG adm <user>
 ```
