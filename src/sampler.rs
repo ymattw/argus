@@ -1,6 +1,7 @@
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::mem::MaybeUninit;
+use std::os::unix::fs::FileExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTimes {
@@ -184,9 +185,14 @@ pub fn parse_proc_stat(content: &str) -> Result<CpuTimes, String> {
     parse_cpu_line(line)
 }
 
-pub fn parse_proc_stat_per_core(content: &str) -> Vec<CpuTimes> {
+/// Parse at most `max` per-core lines (`cpu0`, `cpu1`, ...).
+pub fn parse_proc_stat_cores(content: &str, max: usize) -> Vec<CpuTimes> {
+    if max == 0 {
+        return Vec::new();
+    }
     content
         .lines()
+        .take_while(|l| l.starts_with("cpu"))
         .filter(|line| {
             let Some(tok) = line.split_whitespace().next() else {
                 return false;
@@ -196,6 +202,7 @@ pub fn parse_proc_stat_per_core(content: &str) -> Vec<CpuTimes> {
             };
             !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
         })
+        .take(max)
         .filter_map(|line| parse_cpu_line(line).ok())
         .collect()
 }
@@ -408,15 +415,19 @@ pub fn parse_proc_diskstats(content: &str) -> DiskCounters {
     let mut read_sectors: u64 = 0;
     let mut write_sectors: u64 = 0;
     for line in content.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
+        // major minor name reads merged sectors_read ms writes merged
+        // sectors_written
+        let mut it = line.split_whitespace();
+        let Some(name) = it.nth(2) else {
+            continue;
+        };
+        if !is_whole_disk(name) {
             continue;
         }
-        if !is_whole_disk(cols[2]) {
+        let (Some(r), Some(w)) = (it.nth(2), it.nth(3)) else {
             continue;
-        }
-        if let (Ok(r), Ok(w)) = (cols[5].parse::<u64>(), cols[9].parse::<u64>())
-        {
+        };
+        if let (Ok(r), Ok(w)) = (r.parse::<u64>(), w.parse::<u64>()) {
             read_sectors = read_sectors.saturating_add(r);
             write_sectors = write_sectors.saturating_add(w);
         }
@@ -427,47 +438,141 @@ pub fn parse_proc_diskstats(content: &str) -> DiskCounters {
     }
 }
 
-pub fn read_raw_snapshot(iface: &str) -> Result<RawSnapshot, String> {
-    let stat = fs::read_to_string("/proc/stat")
-        .map_err(|e| format!("failed to read /proc/stat: {e}"))?;
-    let cpu = parse_proc_stat(&stat)?;
-    let cpu_cores = parse_proc_stat_per_core(&stat);
-
-    let net_dev = fs::read_to_string("/proc/net/dev")
-        .map_err(|e| format!("failed to read /proc/net/dev: {e}"))?;
-    let net = parse_proc_net_dev(&net_dev, iface)?;
-
-    let disk = fs::read_to_string("/proc/diskstats")
-        .map(|s| parse_proc_diskstats(&s))
-        .unwrap_or_default();
-
-    Ok(RawSnapshot {
-        cpu,
-        cpu_cores,
-        net,
-        disk,
-    })
+/// Kept-open procfs/sysfs file re-read from offset 0 into a reused buffer:
+/// avoids open/close/statx and heap allocation on every sample.
+struct ProcFile {
+    path: &'static str,
+    file: File,
+    buf: Vec<u8>,
 }
 
-pub fn read_instant_metrics() -> Result<InstantMetrics, String> {
-    let meminfo = fs::read_to_string("/proc/meminfo")
-        .map_err(|e| format!("failed to read /proc/meminfo: {e}"))?;
-    let mem = parse_proc_meminfo(&meminfo)?;
+impl ProcFile {
+    fn open(path: &'static str) -> Result<Self, String> {
+        let file = File::open(path)
+            .map_err(|e| format!("failed to open {path}: {e}"))?;
+        Ok(Self {
+            path,
+            file,
+            buf: vec![0; 4096],
+        })
+    }
 
-    let loadavg = fs::read_to_string("/proc/loadavg")
-        .map_err(|e| format!("failed to read /proc/loadavg: {e}"))?;
-    let load1_x100 = parse_proc_loadavg(&loadavg)?;
+    fn read(&mut self) -> Result<&str, String> {
+        let mut len = 0;
+        loop {
+            if len == self.buf.len() {
+                self.buf.resize(self.buf.len() * 2, 0);
+            }
+            let n = self
+                .file
+                .read_at(&mut self.buf[len..], len as u64)
+                .map_err(|e| format!("failed to read {}: {e}", self.path))?;
+            if n == 0 {
+                break;
+            }
+            len += n;
+        }
+        std::str::from_utf8(&self.buf[..len])
+            .map_err(|e| format!("invalid UTF-8 in {}: {e}", self.path))
+    }
+}
 
-    let sockstat = fs::read_to_string("/proc/net/sockstat")
-        .map_err(|e| format!("failed to read /proc/net/sockstat: {e}"))?;
-    let tcp_conns = parse_proc_sockstat(&sockstat)?;
+enum NetSource {
+    /// `/sys/class/net/<iface>/statistics/{rx,tx}_bytes`: O(1) in kernel.
+    Sysfs(File, File, [u8; 32]),
+    ProcNetDev(ProcFile, String),
+}
 
-    Ok(InstantMetrics {
-        mem_bp: mem.mem_bp,
-        swap_bp: mem.swap_bp,
-        load1_x100,
-        tcp_conns,
-    })
+impl NetSource {
+    fn open(iface: &str) -> Result<Self, String> {
+        let dir = format!("/sys/class/net/{iface}/statistics");
+        if let (Ok(rx), Ok(tx)) = (
+            File::open(format!("{dir}/rx_bytes")),
+            File::open(format!("{dir}/tx_bytes")),
+        ) {
+            return Ok(Self::Sysfs(rx, tx, [0; 32]));
+        }
+        Ok(Self::ProcNetDev(
+            ProcFile::open("/proc/net/dev")?,
+            iface.to_string(),
+        ))
+    }
+
+    fn read(&mut self) -> Result<NetCounters, String> {
+        match self {
+            Self::Sysfs(rx, tx, buf) => Ok(NetCounters {
+                rx_bytes: read_u64_at(rx, buf)?,
+                tx_bytes: read_u64_at(tx, buf)?,
+            }),
+            Self::ProcNetDev(f, iface) => parse_proc_net_dev(f.read()?, iface),
+        }
+    }
+}
+
+fn read_u64_at(f: &File, buf: &mut [u8; 32]) -> Result<u64, String> {
+    let n = f
+        .read_at(buf, 0)
+        .map_err(|e| format!("failed to read NIC counter: {e}"))?;
+    std::str::from_utf8(&buf[..n])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .ok_or_else(|| "invalid NIC counter in sysfs".to_string())
+}
+
+/// Persistent sampler used by the collector and Live view.
+pub struct ProcReader {
+    stat: ProcFile,
+    net: NetSource,
+    disk: Option<ProcFile>,
+    meminfo: ProcFile,
+    loadavg: ProcFile,
+    sockstat: ProcFile,
+    max_cores: usize,
+}
+
+impl ProcReader {
+    /// `max_cores` caps per-core parsing (0 skips per-core lines entirely).
+    pub fn new(iface: &str, max_cores: usize) -> Result<Self, String> {
+        Ok(Self {
+            stat: ProcFile::open("/proc/stat")?,
+            net: NetSource::open(iface)?,
+            disk: ProcFile::open("/proc/diskstats").ok(),
+            meminfo: ProcFile::open("/proc/meminfo")?,
+            loadavg: ProcFile::open("/proc/loadavg")?,
+            sockstat: ProcFile::open("/proc/net/sockstat")?,
+            max_cores,
+        })
+    }
+
+    pub fn raw_snapshot(&mut self) -> Result<RawSnapshot, String> {
+        let stat = self.stat.read()?;
+        let cpu = parse_proc_stat(stat)?;
+        let cpu_cores = parse_proc_stat_cores(stat, self.max_cores);
+        let net = self.net.read()?;
+        let disk = self
+            .disk
+            .as_mut()
+            .and_then(|f| f.read().ok().map(parse_proc_diskstats))
+            .unwrap_or_default();
+        Ok(RawSnapshot {
+            cpu,
+            cpu_cores,
+            net,
+            disk,
+        })
+    }
+
+    pub fn instant_metrics(&mut self) -> Result<InstantMetrics, String> {
+        let mem = parse_proc_meminfo(self.meminfo.read()?)?;
+        let load1_x100 = parse_proc_loadavg(self.loadavg.read()?)?;
+        let tcp_conns = parse_proc_sockstat(self.sockstat.read()?)?;
+        Ok(InstantMetrics {
+            mem_bp: mem.mem_bp,
+            swap_bp: mem.swap_bp,
+            load1_x100,
+            tcp_conns,
+        })
+    }
 }
 
 pub fn read_uptime_secs() -> Option<f64> {
@@ -595,10 +700,12 @@ cpu  280 0 0 920 0 0 0 0
 cpu0 160 0 0 440 0 0 0 0
 cpu1 120 0 0 480 0 0 0 0
 ";
-        let cores1 = parse_proc_stat_per_core(s1);
-        let cores2 = parse_proc_stat_per_core(s2);
+        let cores1 = parse_proc_stat_cores(s1, usize::MAX);
+        let cores2 = parse_proc_stat_cores(s2, usize::MAX);
         assert_eq!(cores1.len(), 2);
         assert_eq!(cores2.len(), 2);
+        assert!(parse_proc_stat_cores(s1, 0).is_empty());
+        assert_eq!(parse_proc_stat_cores(s1, 1).len(), 1);
         // cpu0: 60/100 = 60%, cpu1: 20/100 = 20%, agg: 80/200 = 40%
         assert_eq!(
             CpuTimes::per_core_delta_bp(&cores1, &cores2),

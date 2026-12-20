@@ -12,8 +12,8 @@ use signal_hook::low_level::pipe as sig_pipe;
 
 use crate::db::{Database, Sample};
 use crate::sampler::{
-    read_instant_metrics, read_raw_snapshot, read_uptime_secs, resolve_iface,
-    CpuTimes, DiskCounters, InstantMetrics, NetCounters, RawSnapshot,
+    read_uptime_secs, resolve_iface, CpuTimes, DiskCounters, InstantMetrics,
+    NetCounters, ProcReader, RawSnapshot,
 };
 
 const CLEANUP_EVERY_WRITES: u64 = 1440;
@@ -159,8 +159,9 @@ pub fn run_collector(
 
     let iface = resolve_iface(iface_override)?;
     let db = Database::open_rw(db_path)?;
+    let mut reader = ProcReader::new(&iface, 0)?;
 
-    let mut prev_snap = read_raw_snapshot(&iface)?;
+    let mut prev_snap = reader.raw_snapshot()?;
     let mut prev_instant = Instant::now();
     let mut writes_since_cleanup: u64 = 0;
     let mut pending: Vec<Sample> = Vec::with_capacity(FLUSH_EVERY_SAMPLES);
@@ -176,7 +177,7 @@ pub fn run_collector(
                 || prev_snap.disk.read_bytes > 0
                 || prev_snap.disk.write_bytes > 0)
         {
-            if let Ok(instant) = read_instant_metrics() {
+            if let Ok(instant) = reader.instant_metrics() {
                 let sample = build_boot_sample(
                     now_ts,
                     uptime_secs,
@@ -211,7 +212,7 @@ pub fn run_collector(
             now_instant.duration_since(prev_instant).as_secs().max(1) as i64;
         let now_ts = Utc::now().timestamp();
 
-        match (read_raw_snapshot(&iface), read_instant_metrics()) {
+        match (reader.raw_snapshot(), reader.instant_metrics()) {
             (Ok(curr_snap), Ok(instant)) => {
                 pending.push(build_delta_sample(
                     now_ts, dt_sec, &prev_snap, &curr_snap, &instant,
@@ -247,7 +248,7 @@ pub fn run_collector(
     let tail_secs = prev_instant.elapsed().as_secs();
     if tail_secs >= 1 {
         if let (Ok(curr_snap), Ok(instant)) =
-            (read_raw_snapshot(&iface), read_instant_metrics())
+            (reader.raw_snapshot(), reader.instant_metrics())
         {
             let now_ts = Utc::now().timestamp();
             pending.push(build_delta_sample(

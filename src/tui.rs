@@ -23,9 +23,9 @@ use ratatui::{Frame, Terminal};
 
 use crate::db::{Database, Sample};
 use crate::sampler::{
-    read_cpu_cores, read_hostname, read_instant_metrics, read_live_extras,
-    read_mem_totals_bytes, read_raw_snapshot, resolve_iface, CpuTimes,
-    DiskCounters, LiveExtras, NetCounters, RawSnapshot,
+    read_cpu_cores, read_hostname, read_live_extras, read_mem_totals_bytes,
+    resolve_iface, CpuTimes, DiskCounters, LiveExtras, NetCounters, ProcReader,
+    RawSnapshot,
 };
 use crate::stats::{
     build_chart_series, bytes_rate_unit_scale, format_axis_ts,
@@ -38,6 +38,8 @@ const LIVE_MIN_WINDOW_SECS: usize = 60;
 const LIVE_MAX_CAPACITY: usize = 900;
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_EXTRAS_INTERVAL: Duration = Duration::from_secs(10);
+/// Only this many per-core series are charted, so only parse this many.
+const MAX_CHART_CORES: usize = 8;
 
 /// Scale the visible Live window to terminal width (~2s per chart column,
 /// matching Braille's 2 horizontal dots per cell), rounded to whole minutes
@@ -117,6 +119,8 @@ pub struct App {
     pub last_live_tick: Instant,
     pub last_extras_tick: Instant,
 
+    pub reader: Option<ProcReader>,
+
     pub fatal_error: Option<String>,
     pub needs_clear: bool,
     pub should_quit: bool,
@@ -164,6 +168,7 @@ impl App {
             live_extras: read_live_extras(),
             last_live_tick: Instant::now(),
             last_extras_tick: Instant::now(),
+            reader: None,
             fatal_error: None,
             needs_clear: false,
             should_quit: false,
@@ -212,7 +217,20 @@ impl App {
         self.live_extras = read_live_extras();
         self.last_live_tick = Instant::now();
         self.last_extras_tick = Instant::now();
-        match (read_raw_snapshot(&self.iface), read_instant_metrics()) {
+        if self.reader.is_none() {
+            match ProcReader::new(&self.iface, MAX_CHART_CORES) {
+                Ok(r) => self.reader = Some(r),
+                Err(e) => {
+                    self.live_prev = None;
+                    self.fail(format!(
+                        "failed to read live metrics: {e}\nFix: check /proc access or specify --iface <IFACE>"
+                    ));
+                    return;
+                }
+            }
+        }
+        let reader = self.reader.as_mut().expect("reader initialized");
+        match (reader.raw_snapshot(), reader.instant_metrics()) {
             (Ok(snap), Ok(_)) => {
                 self.live_prev = Some((snap, Instant::now()));
             }
@@ -246,7 +264,10 @@ impl App {
         let now_inst = Instant::now();
         let dt_secs = now_inst.duration_since(prev_inst).as_secs_f64().max(0.1);
 
-        match (read_raw_snapshot(&self.iface), read_instant_metrics()) {
+        let Some(reader) = self.reader.as_mut() else {
+            return false;
+        };
+        match (reader.raw_snapshot(), reader.instant_metrics()) {
             (Ok(curr_snap), Ok(instant)) => {
                 let (cpu_bp, steal_bp) =
                     CpuTimes::delta_bp(&prev_snap.cpu, &curr_snap.cpu);
@@ -949,7 +970,6 @@ fn draw_live_chart(
 
     match app.metric {
         ChartMetric::Cpu => {
-            const MAX_CHART_CORES: usize = 8;
             const CORE_COLORS: [Color; MAX_CHART_CORES] = [
                 Color::Green,
                 Color::Yellow,
@@ -1583,6 +1603,7 @@ mod tests {
             },
             last_live_tick: Instant::now(),
             last_extras_tick: Instant::now(),
+            reader: None,
             fatal_error: None,
             needs_clear: false,
             should_quit: false,
