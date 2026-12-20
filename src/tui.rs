@@ -1,5 +1,6 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::{self, Stdout};
+use std::io::{self, BufWriter, Stdout};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,7 @@ use crate::stats::{
     build_chart_series, bytes_rate_unit_scale, format_axis_ts,
     format_bytes_iec, format_bytes_rate, format_live_ts, format_mem_total,
     format_rate_bps, format_uptime, rate_unit_scale, summarize, AggMode,
-    Summary, TimeRange,
+    ChartPoint, Summary, TimeRange,
 };
 
 const LIVE_MIN_WINDOW_SECS: usize = 60;
@@ -40,6 +41,8 @@ const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_EXTRAS_INTERVAL: Duration = Duration::from_secs(10);
 /// Only this many per-core series are charted, so only parse this many.
 const MAX_CHART_CORES: usize = 8;
+
+type ChartKey = (TimeRange, AggMode, usize, i64, i64, usize, bool);
 
 /// Scale the visible Live window to terminal width (~2s per chart column,
 /// matching Braille's 2 horizontal dots per cell), rounded to whole minutes
@@ -120,6 +123,7 @@ pub struct App {
     pub last_extras_tick: Instant,
 
     pub reader: Option<ProcReader>,
+    pub chart_cache: RefCell<Option<(ChartKey, Vec<ChartPoint>)>>,
 
     pub fatal_error: Option<String>,
     pub needs_clear: bool,
@@ -169,6 +173,7 @@ impl App {
             last_live_tick: Instant::now(),
             last_extras_tick: Instant::now(),
             reader: None,
+            chart_cache: RefCell::new(None),
             fatal_error: None,
             needs_clear: false,
             should_quit: false,
@@ -195,6 +200,7 @@ impl App {
         self.window_end_ts = now_ts;
         self.window_start_ts = now_ts - self.range.duration_secs();
         self.live_extras = read_live_extras();
+        self.chart_cache.borrow_mut().take();
 
         match Database::open_ro(&self.db_path)
             .and_then(|db| db.query_since(self.window_start_ts))
@@ -427,8 +433,10 @@ impl App {
     }
 }
 
+type Out = BufWriter<Stdout>;
+
 struct TerminalGuard {
-    terminal: Terminal<CrosstermBackend<Stdout>>,
+    terminal: Terminal<CrosstermBackend<Out>>,
 }
 
 impl TerminalGuard {
@@ -442,7 +450,9 @@ impl TerminalGuard {
             MoveTo(0, 0),
             Hide
         )?;
-        let backend = CrosstermBackend::new(stdout);
+        // One write(2) per frame instead of per 1 KiB LineWriter chunk.
+        let backend =
+            CrosstermBackend::new(BufWriter::with_capacity(32 * 1024, stdout));
         let mut terminal = Terminal::new(backend)?;
         terminal.clear()?;
         Ok(Self { terminal })
@@ -1151,15 +1161,31 @@ fn draw_history_chart(
 ) {
     let block = Block::default().borders(Borders::ALL).title(title);
     let max_buckets = area.width.saturating_sub(10).max(8) as usize;
-    let points = build_chart_series(
-        &app.samples,
+    // Metric switches and redraws reuse the series; only range/agg/width
+    // changes or a reload recompute it.
+    let key = (
         app.range,
         app.agg_mode,
+        max_buckets,
         app.window_start_ts,
         app.window_end_ts,
-        max_buckets,
+        app.samples.len(),
         app.use_utc,
     );
+    let mut cache = app.chart_cache.borrow_mut();
+    if cache.as_ref().map(|(k, _)| k) != Some(&key) {
+        let pts = build_chart_series(
+            &app.samples,
+            app.range,
+            app.agg_mode,
+            app.window_start_ts,
+            app.window_end_ts,
+            max_buckets,
+            app.use_utc,
+        );
+        *cache = Some((key, pts));
+    }
+    let points = &cache.as_ref().expect("chart cache filled").1;
 
     if points.is_empty() {
         let msg = Paragraph::new("No historical samples in this range.")
@@ -1604,6 +1630,7 @@ mod tests {
             last_live_tick: Instant::now(),
             last_extras_tick: Instant::now(),
             reader: None,
+            chart_cache: RefCell::new(None),
             fatal_error: None,
             needs_clear: false,
             should_quit: false,
