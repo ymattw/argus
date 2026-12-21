@@ -26,7 +26,7 @@ use crate::db::{Database, Sample};
 use crate::sampler::{
     detect_default_iface, read_cpu_cores, read_hostname, read_live_extras,
     read_mem_totals_bytes, CpuTimes, DiskCounters, InstantMetrics, LiveExtras,
-    NetCounters, ProcReader, RawSnapshot,
+    NetCounters, ProcReader, PsiAvg10, RawSnapshot,
 };
 use crate::stats::{
     build_chart_series, bytes_rate_unit_scale, format_axis_ts,
@@ -619,25 +619,116 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
     parts.push(format!("Load: {load_str}"));
     parts.push(format!("Conn: {tcp_str}"));
-    if let Some(disk) = app.live_extras.root_disk {
-        parts.push(format!(
-            "Rootfs: {:.0}% ({} avail)",
-            disk.used_pct,
-            format_mem_total(disk.avail_bytes)
-        ));
-    }
-    if let Some(zram) = app.live_extras.zram_ratio {
-        parts.push(format!("zram: {zram:.1}x"));
-    }
 
-    let line2 = vec![
-        Span::raw(format!("{:<pad$} | ", app.host)),
-        Span::raw(parts.join(" | ")),
-    ];
+    let host_prefix = format!("{:<pad$} | ", app.host);
+    let info_text = parts.join(" | ");
+    let rootfs = app.live_extras.root_disk.map(|disk| {
+        (
+            format!("Rootfs: {:.0}%", disk.used_pct),
+            format!(" ({} avail)", format_mem_total(disk.avail_bytes)),
+            disk.used_pct,
+        )
+    });
+    let psi_items = app.live_extras.pressure.map(|p| {
+        [
+            (
+                format!("CPU {:.1}%", p.cpu.some),
+                p.cpu.some,
+                psi_color(p.cpu, 10.0, 30.0, f64::INFINITY, f64::INFINITY),
+            ),
+            (
+                format!("Mem {:.1}%", p.mem.some),
+                p.mem.some,
+                psi_color(p.mem, 5.0, 25.0, 1.0, 5.0),
+            ),
+            (
+                format!("IO {:.1}%", p.io.some),
+                p.io.some,
+                psi_color(p.io, 10.0, 30.0, 2.0, 10.0),
+            ),
+        ]
+    });
+
+    let mut base_w = host_prefix.len() + info_text.len();
+    let mut bar_count = 0usize;
+    if let Some((ref head, ref tail, _)) = rootfs {
+        base_w += " | ".len() + head.len() + tail.len();
+        bar_count += 1;
+    }
+    if let Some(ref items) = psi_items {
+        base_w += " | PSI: ".len()
+            + items.iter().map(|(s, _, _)| s.len()).sum::<usize>()
+            + (items.len() - 1);
+        bar_count += items.len();
+    }
+    let inner = usize::from(area.width.saturating_sub(2));
+    let header_bar_w = inner
+        .saturating_sub(base_w)
+        .checked_div(bar_count)
+        .unwrap_or(0)
+        .saturating_sub(1)
+        .min(6);
+
+    let mut line2 = vec![Span::raw(host_prefix), Span::raw(info_text)];
+    if let Some((head, tail, used_pct)) = rootfs {
+        line2.push(Span::raw(" | "));
+        line2.push(Span::raw(head));
+        if header_bar_w >= 4 {
+            line2.push(Span::raw(" "));
+            push_bar_spans(
+                &mut line2,
+                used_pct,
+                header_bar_w,
+                usage_color(used_pct),
+                0,
+            );
+        }
+        line2.push(Span::raw(tail));
+    }
+    if let Some(items) = psi_items {
+        line2.push(Span::raw(" | PSI: "));
+        for (i, (text, pct, color)) in items.into_iter().enumerate() {
+            if i > 0 {
+                line2.push(Span::raw(" "));
+            }
+            let mut style = Style::default().fg(color);
+            if color != Color::Green {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            line2.push(Span::styled(text, style));
+            if header_bar_w >= 4 {
+                line2.push(Span::raw(" "));
+                let min_filled = usize::from(color != Color::Green);
+                push_bar_spans(
+                    &mut line2,
+                    pct,
+                    header_bar_w,
+                    color,
+                    min_filled,
+                );
+            }
+        }
+    }
 
     let header = Paragraph::new(vec![Line::from(line1), Line::from(line2)])
         .block(Block::default().borders(Borders::ALL));
     f.render_widget(header, area);
+}
+
+fn psi_color(
+    psi: PsiAvg10,
+    some_warn: f64,
+    some_crit: f64,
+    full_warn: f64,
+    full_crit: f64,
+) -> Color {
+    if psi.some >= some_crit || psi.full >= full_crit {
+        Color::Red
+    } else if psi.some >= some_warn || psi.full >= full_warn {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
 }
 
 fn card_cols(area: Rect) -> [Rect; 6] {
@@ -652,14 +743,61 @@ fn render_card(
     f: &mut Frame<'_>,
     area: Rect,
     title: impl Into<String>,
-    lines: [String; 3],
+    lines: [impl Into<Line<'static>>; 3],
 ) {
-    let text: Vec<Line<'static>> = lines.into_iter().map(Line::from).collect();
+    let text: Vec<Line<'static>> = lines.into_iter().map(Into::into).collect();
     f.render_widget(
         Paragraph::new(text)
             .block(Block::default().borders(Borders::ALL).title(title.into())),
         area,
     );
+}
+
+fn usage_color(pct: f64) -> Color {
+    if pct >= 90.0 {
+        Color::Red
+    } else if pct >= 70.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    }
+}
+
+fn push_bar_spans(
+    spans: &mut Vec<Span<'static>>,
+    pct: f64,
+    bar_w: usize,
+    color: Color,
+    min_filled: usize,
+) {
+    let clamped = pct.clamp(0.0, 100.0);
+    let filled = (((clamped / 100.0) * bar_w as f64).round() as usize)
+        .max(min_filled)
+        .min(bar_w);
+    let empty = bar_w - filled;
+    if filled > 0 {
+        spans
+            .push(Span::styled("█".repeat(filled), Style::default().fg(color)));
+    }
+    if empty > 0 {
+        spans.push(Span::styled(
+            "░".repeat(empty),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+}
+
+fn pct_bar_line(label: &str, pct: f64, card_width: u16) -> Line<'static> {
+    let clamped = pct.clamp(0.0, 100.0);
+    let prefix = format!("{label:<6}{pct:>5.1}%");
+    let inner = usize::from(card_width.saturating_sub(2));
+    let bar_w = inner.saturating_sub(prefix.len() + 2);
+    if bar_w < 4 {
+        return Line::from(prefix);
+    }
+    let mut spans = vec![Span::raw(format!("{prefix} "))];
+    push_bar_spans(&mut spans, clamped, bar_w, usage_color(clamped), 0);
+    Line::from(spans)
 }
 
 fn draw_history_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -671,9 +809,9 @@ fn draw_history_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
         cols[0],
         cpu_card_title(app.cpu_cores, cols[0].width),
         [
-            format!("P95:  {:>5.1}%", s.cpu.p95),
-            format!("Mean: {:>5.1}%", s.cpu.mean),
-            format!("St:   {:>5.1}%", s.steal.p95),
+            pct_bar_line("P95:", s.cpu.p95, cols[0].width),
+            pct_bar_line("Mean:", s.cpu.mean, cols[0].width),
+            pct_bar_line("St:", s.steal.p95, cols[0].width),
         ],
     );
     render_card(
@@ -685,9 +823,9 @@ fn draw_history_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
             cols[1].width,
         ),
         [
-            format!("P95:  {:>5.1}%", s.mem.p95),
-            format!("Mean: {:>5.1}%", s.mem.mean),
-            format!("Swap: {:>5.1}%", s.swap.p95),
+            pct_bar_line("P95:", s.mem.p95, cols[1].width),
+            pct_bar_line("Mean:", s.mem.mean, cols[1].width),
+            pct_bar_line("Swap:", s.swap.p95, cols[1].width),
         ],
     );
     render_card(
@@ -764,9 +902,17 @@ fn draw_live_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
         cols[0],
         cpu_card_title(app.cpu_cores, cols[0].width),
         [
-            format!("CPU:  {:>5.1}%", last.map(|p| p.pt.cpu).unwrap_or(0.0)),
-            format!("Peak: {:>5.1}%", cpu_peak),
-            format!("St:   {:>5.1}%", last.map(|p| p.steal).unwrap_or(0.0)),
+            pct_bar_line(
+                "CPU:",
+                last.map(|p| p.pt.cpu).unwrap_or(0.0),
+                cols[0].width,
+            ),
+            pct_bar_line("Peak:", cpu_peak, cols[0].width),
+            pct_bar_line(
+                "St:",
+                last.map(|p| p.steal).unwrap_or(0.0),
+                cols[0].width,
+            ),
         ],
     );
     render_card(
@@ -778,9 +924,17 @@ fn draw_live_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
             cols[1].width,
         ),
         [
-            format!("Mem:  {:>5.1}%", last.map(|p| p.pt.mem).unwrap_or(0.0)),
-            format!("Swap: {:>5.1}%", last.map(|p| p.pt.swap).unwrap_or(0.0)),
-            format!("Peak: {:>5.1}%", mem_peak),
+            pct_bar_line(
+                "Mem:",
+                last.map(|p| p.pt.mem).unwrap_or(0.0),
+                cols[1].width,
+            ),
+            pct_bar_line(
+                "Swap:",
+                last.map(|p| p.pt.swap).unwrap_or(0.0),
+                cols[1].width,
+            ),
+            pct_bar_line("Peak:", mem_peak, cols[1].width),
         ],
     );
     render_card(
@@ -1363,7 +1517,20 @@ mod tests {
                     avail_bytes: 41 * 1024 * 1024 * 1024,
                 }),
                 uptime_secs: Some(90_000.0),
-                zram_ratio: Some(3.2),
+                pressure: Some(crate::sampler::PressureInfo {
+                    cpu: PsiAvg10 {
+                        some: 1.2,
+                        full: 0.0,
+                    },
+                    mem: PsiAvg10 {
+                        some: 8.5,
+                        full: 0.5,
+                    },
+                    io: PsiAvg10 {
+                        some: 32.0,
+                        full: 12.0,
+                    },
+                }),
             },
             last_extras_tick: Instant::now(),
             reader: None,

@@ -117,11 +117,24 @@ pub struct RootDiskInfo {
     pub avail_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PsiAvg10 {
+    pub some: f64,
+    pub full: f64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PressureInfo {
+    pub cpu: PsiAvg10,
+    pub mem: PsiAvg10,
+    pub io: PsiAvg10,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiveExtras {
     pub root_disk: Option<RootDiskInfo>,
     pub uptime_secs: Option<f64>,
-    pub zram_ratio: Option<f64>,
+    pub pressure: Option<PressureInfo>,
 }
 
 fn ratio_to_bp(num: u64, den: u64) -> u16 {
@@ -351,15 +364,27 @@ fn parse_proc_uptime(content: &str) -> Result<f64, String> {
     Ok(secs.max(0.0))
 }
 
-fn parse_zram_mm_stat(content: &str) -> Option<f64> {
-    let mut parts = content.split_whitespace();
-    let orig: f64 = parts.next()?.parse().ok()?;
-    let compr: f64 = parts.next()?.parse().ok()?;
-    if compr > 0.0 && orig >= 0.0 {
-        Some(orig / compr)
-    } else {
-        None
+fn parse_psi_avg10(content: &str) -> Option<PsiAvg10> {
+    let mut some = None;
+    let mut full = 0.0;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let kind = match parts.next() {
+            Some(k @ ("some" | "full")) => k,
+            _ => continue,
+        };
+        let val = parts
+            .find_map(|tok| tok.strip_prefix("avg10="))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())?
+            .clamp(0.0, 100.0);
+        if kind == "some" {
+            some = Some(val);
+        } else {
+            full = val;
+        }
     }
+    Some(PsiAvg10 { some: some?, full })
 }
 
 pub fn detect_default_iface() -> Result<String, String> {
@@ -564,9 +589,17 @@ pub fn read_uptime_secs() -> Option<f64> {
     parse_proc_uptime(&content).ok()
 }
 
-fn read_zram_ratio() -> Option<f64> {
-    let content = fs::read_to_string("/sys/block/zram0/mm_stat").ok()?;
-    parse_zram_mm_stat(&content)
+fn read_psi(path: &str) -> Option<PsiAvg10> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_psi_avg10(&content)
+}
+
+fn read_pressure_info() -> Option<PressureInfo> {
+    Some(PressureInfo {
+        cpu: read_psi("/proc/pressure/cpu")?,
+        mem: read_psi("/proc/pressure/memory")?,
+        io: read_psi("/proc/pressure/io")?,
+    })
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -605,7 +638,7 @@ pub fn read_live_extras() -> LiveExtras {
     LiveExtras {
         root_disk: read_root_disk_info(),
         uptime_secs: read_uptime_secs(),
-        zram_ratio: read_zram_ratio(),
+        pressure: read_pressure_info(),
     }
 }
 
