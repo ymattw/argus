@@ -25,8 +25,8 @@ use ratatui::{Frame, Terminal};
 use crate::db::{Database, Sample};
 use crate::sampler::{
     detect_default_iface, read_cpu_cores, read_hostname, read_live_extras,
-    read_mem_totals_bytes, CpuTimes, DiskCounters, LiveExtras, NetCounters,
-    ProcReader, RawSnapshot,
+    read_mem_totals_bytes, CpuTimes, DiskCounters, InstantMetrics, LiveExtras,
+    NetCounters, ProcReader, RawSnapshot,
 };
 use crate::stats::{
     build_chart_series, bytes_rate_unit_scale, format_axis_ts,
@@ -36,7 +36,7 @@ use crate::stats::{
 };
 
 const LIVE_MIN_WINDOW_SECS: usize = 60;
-const LIVE_MAX_CAPACITY: usize = 900;
+const LIVE_MAX_WINDOW_SECS: usize = 900;
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_EXTRAS_INTERVAL: Duration = Duration::from_secs(10);
 /// Only this many per-core series are charted, so only parse this many.
@@ -51,7 +51,7 @@ fn live_window_secs(term_width: u16) -> usize {
     let plot_cols = usize::from(term_width.saturating_sub(12));
     let raw_secs = plot_cols.saturating_mul(2);
     let mins = raw_secs.saturating_add(30) / 60;
-    (mins * 60).clamp(LIVE_MIN_WINDOW_SECS, LIVE_MAX_CAPACITY)
+    (mins * 60).clamp(LIVE_MIN_WINDOW_SECS, LIVE_MAX_WINDOW_SECS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +109,7 @@ struct App {
     window_end_ts: i64,
 
     live_points: VecDeque<LivePoint>,
+    live_window: usize,
     live_prev: Option<(RawSnapshot, Instant)>,
     live_extras: LiveExtras,
     last_extras_tick: Instant,
@@ -152,7 +153,8 @@ impl App {
             summary: Summary::default(),
             window_start_ts: now_ts - range.duration_secs(),
             window_end_ts: now_ts,
-            live_points: VecDeque::with_capacity(LIVE_MAX_CAPACITY),
+            live_points: VecDeque::new(),
+            live_window: LIVE_MIN_WINDOW_SECS,
             live_prev: None,
             live_extras: LiveExtras::default(),
             last_extras_tick: Instant::now(),
@@ -182,6 +184,7 @@ impl App {
         self.window_end_ts = now_ts;
         self.window_start_ts = now_ts - self.range.duration_secs();
         self.live_extras = read_live_extras();
+        self.last_extras_tick = Instant::now();
         self.chart_cache = None;
 
         match Database::open_ro(&self.db_path)
@@ -203,9 +206,14 @@ impl App {
         self.live_mode = true;
         self.samples = Vec::new();
         self.chart_cache = None;
-        self.live_points.clear();
         self.live_extras = read_live_extras();
         self.last_extras_tick = Instant::now();
+        if self.live_prev.is_none() {
+            self.init_live_sampler();
+        }
+    }
+
+    fn init_live_sampler(&mut self) {
         if self.reader.is_none() {
             match ProcReader::new(&self.iface, MAX_CHART_CORES) {
                 Ok(r) => self.reader = Some(r),
@@ -232,64 +240,94 @@ impl App {
         }
     }
 
-    fn poll_live(&mut self) -> bool {
-        if !self.live_mode {
-            return false;
+    fn set_live_window(&mut self, window_secs: usize) {
+        self.live_window =
+            window_secs.clamp(LIVE_MIN_WINDOW_SECS, LIVE_MAX_WINDOW_SECS);
+        self.prune_live_points();
+    }
+
+    fn prune_live_points(&mut self) {
+        if let Some(latest_ts) = self.live_points.back().map(|p| p.pt.x) {
+            let cutoff = latest_ts - self.live_window as f64;
+            while self.live_points.front().is_some_and(|p| p.pt.x < cutoff) {
+                self.live_points.pop_front();
+            }
         }
+        let max_len = self.live_window.saturating_add(1);
+        while self.live_points.len() > max_len {
+            self.live_points.pop_front();
+        }
+    }
+
+    fn record_live_sample(
+        &mut self,
+        curr_snap: RawSnapshot,
+        instant: InstantMetrics,
+        now_inst: Instant,
+        now_ts: f64,
+    ) {
         let Some((prev_snap, prev_inst)) = &self.live_prev else {
+            return;
+        };
+        let dt_secs =
+            now_inst.duration_since(*prev_inst).as_secs_f64().max(0.1);
+        let (cpu_bp, steal_bp) =
+            CpuTimes::delta_bp(&prev_snap.cpu, &curr_snap.cpu);
+        let per_core_cpu: Vec<f64> = CpuTimes::per_core_delta_bp(
+            &prev_snap.cpu_cores,
+            &curr_snap.cpu_cores,
+        )
+        .into_iter()
+        .map(|bp| f64::from(bp) / 100.0)
+        .collect();
+        let (rx_bytes, tx_bytes) =
+            NetCounters::delta(&prev_snap.net, &curr_snap.net);
+        let (dr_bytes, dw_bytes) =
+            DiskCounters::delta(&prev_snap.disk, &curr_snap.disk);
+
+        let pt = LivePoint {
+            pt: ChartPoint {
+                x: now_ts,
+                cpu: f64::from(cpu_bp) / 100.0,
+                mem: f64::from(instant.mem_bp) / 100.0,
+                swap: f64::from(instant.swap_bp) / 100.0,
+                rx_bps: rx_bytes as f64 * 8.0 / dt_secs,
+                tx_bps: tx_bytes as f64 * 8.0 / dt_secs,
+                disk_read_bps: dr_bytes as f64 / dt_secs,
+                disk_write_bps: dw_bytes as f64 / dt_secs,
+            },
+            per_core_cpu,
+            steal: f64::from(steal_bp) / 100.0,
+            load1: instant.load1_x100 as f64 / 100.0,
+            tcp_conns: instant.tcp_conns,
+        };
+        self.live_points.push_back(pt);
+        self.prune_live_points();
+        self.live_prev = Some((curr_snap, now_inst));
+    }
+
+    fn poll_live(&mut self) -> bool {
+        let Some((_, prev_inst)) = &self.live_prev else {
             return false;
         };
         let now_inst = Instant::now();
-        let elapsed = now_inst.duration_since(*prev_inst);
-        if elapsed < LIVE_POLL_INTERVAL {
+        if now_inst.duration_since(*prev_inst) < LIVE_POLL_INTERVAL {
             return false;
         }
-        if self.last_extras_tick.elapsed() >= LIVE_EXTRAS_INTERVAL {
+        if self.live_mode
+            && self.last_extras_tick.elapsed() >= LIVE_EXTRAS_INTERVAL
+        {
             self.live_extras = read_live_extras();
             self.last_extras_tick = now_inst;
         }
 
-        let dt_secs = elapsed.as_secs_f64().max(0.1);
         let Some(reader) = self.reader.as_mut() else {
             return false;
         };
         match (reader.raw_snapshot(), reader.instant_metrics()) {
             (Ok(curr_snap), Ok(instant)) => {
-                let (cpu_bp, steal_bp) =
-                    CpuTimes::delta_bp(&prev_snap.cpu, &curr_snap.cpu);
-                let per_core_cpu: Vec<f64> = CpuTimes::per_core_delta_bp(
-                    &prev_snap.cpu_cores,
-                    &curr_snap.cpu_cores,
-                )
-                .into_iter()
-                .map(|bp| f64::from(bp) / 100.0)
-                .collect();
-                let (rx_bytes, tx_bytes) =
-                    NetCounters::delta(&prev_snap.net, &curr_snap.net);
-                let (dr_bytes, dw_bytes) =
-                    DiskCounters::delta(&prev_snap.disk, &curr_snap.disk);
-
-                let pt = LivePoint {
-                    pt: ChartPoint {
-                        x: Utc::now().timestamp_millis() as f64 / 1000.0,
-                        cpu: f64::from(cpu_bp) / 100.0,
-                        mem: f64::from(instant.mem_bp) / 100.0,
-                        swap: f64::from(instant.swap_bp) / 100.0,
-                        rx_bps: rx_bytes as f64 * 8.0 / dt_secs,
-                        tx_bps: tx_bytes as f64 * 8.0 / dt_secs,
-                        disk_read_bps: dr_bytes as f64 / dt_secs,
-                        disk_write_bps: dw_bytes as f64 / dt_secs,
-                    },
-                    per_core_cpu,
-                    steal: f64::from(steal_bp) / 100.0,
-                    load1: instant.load1_x100 as f64 / 100.0,
-                    tcp_conns: instant.tcp_conns,
-                };
-                if self.live_points.len() >= LIVE_MAX_CAPACITY {
-                    self.live_points.pop_front();
-                }
-                self.live_points.push_back(pt);
-                self.live_prev = Some((curr_snap, now_inst));
+                let now_ts = Utc::now().timestamp_millis() as f64 / 1000.0;
+                self.record_live_sample(curr_snap, instant, now_inst, now_ts);
                 true
             }
             (Err(e), _) | (_, Err(e)) => {
@@ -300,17 +338,10 @@ impl App {
     }
 
     fn next_poll_timeout(&self) -> Option<Duration> {
-        if !self.live_mode {
-            return None;
-        }
-        let elapsed = self
-            .live_prev
-            .as_ref()
-            .map(|(_, inst)| inst.elapsed())
-            .unwrap_or_default();
+        let (_, inst) = self.live_prev.as_ref()?;
         Some(
             LIVE_POLL_INTERVAL
-                .saturating_sub(elapsed)
+                .saturating_sub(inst.elapsed())
                 .max(Duration::from_millis(1)),
         )
     }
@@ -458,13 +489,18 @@ fn run_event_loop<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
 ) -> io::Result<()> {
+    if let Ok(size) = terminal.size() {
+        app.set_live_window(live_window_secs(size.width));
+    }
     let mut dirty = true;
     while !app.should_quit {
         if app.poll_live() {
             if app.should_quit {
                 break;
             }
-            dirty = true;
+            if app.live_mode {
+                dirty = true;
+            }
         }
         if dirty {
             if app.needs_clear {
@@ -486,7 +522,8 @@ fn run_event_loop<B: Backend>(
                         dirty = true;
                     }
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(w, _) => {
+                    app.set_live_window(live_window_secs(w));
                     app.needs_clear = true;
                     dirty = true;
                 }
@@ -499,7 +536,7 @@ fn run_event_loop<B: Backend>(
 
 fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
     let area = f.area();
-    let live_win = live_window_secs(area.width);
+    app.set_live_window(live_window_secs(area.width));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -511,31 +548,12 @@ fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
 
     draw_header(f, chunks[0], app);
     if app.live_mode {
-        let (latest_ts, vis) = visible_live_points(app, live_win);
-        draw_live_cards(f, chunks[1], app, &vis);
-        draw_live_chart(f, chunks[2], app, latest_ts, &vis, live_win);
+        draw_live_cards(f, chunks[1], app);
+        draw_live_chart(f, chunks[2], app);
     } else {
         draw_history_cards(f, chunks[1], app);
         draw_history_chart(f, chunks[2], app);
     }
-}
-
-fn visible_live_points(
-    app: &App,
-    window_secs: usize,
-) -> (f64, Vec<&LivePoint>) {
-    let latest_ts = app
-        .live_points
-        .back()
-        .map(|p| p.pt.x)
-        .unwrap_or_else(|| Utc::now().timestamp() as f64);
-    let cutoff = latest_ts - window_secs as f64;
-    let pts: Vec<&LivePoint> = app
-        .live_points
-        .iter()
-        .filter(|p| p.pt.x >= cutoff)
-        .collect();
-    (latest_ts, pts)
 }
 
 fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -714,14 +732,10 @@ fn draw_history_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
-fn draw_live_cards(
-    f: &mut Frame<'_>,
-    area: Rect,
-    app: &App,
-    vis: &[&LivePoint],
-) {
+fn draw_live_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
     let cols = card_cols(area);
-    let last = vis.last().copied();
+    let vis = &app.live_points;
+    let last = vis.back();
     let cpu_peak = vis.iter().map(|p| p.pt.cpu).fold(0.0_f64, f64::max);
     let mem_peak = vis.iter().map(|p| p.pt.mem).fold(0.0_f64, f64::max);
     let dr_peak = vis
@@ -963,24 +977,18 @@ fn render_metric_chart<'a>(
     }
 }
 
-fn draw_live_chart(
-    f: &mut Frame<'_>,
-    area: Rect,
-    app: &App,
-    latest_ts: f64,
-    vis: &[&LivePoint],
-    live_win: usize,
-) {
+fn draw_live_chart(f: &mut Frame<'_>, area: Rect, app: &App) {
     let block = chart_block(app);
-    if vis.is_empty() {
+    let vis = &app.live_points;
+    let Some(latest_ts) = vis.back().map(|p| p.pt.x) else {
         let msg = Paragraph::new("Collecting live samples (1s interval)...")
             .style(Style::default().fg(Color::DarkGray))
             .block(block);
         f.render_widget(msg, area);
         return;
-    }
+    };
 
-    let x_min = latest_ts - live_win as f64;
+    let x_min = latest_ts - app.live_window as f64;
     let x_max = latest_ts;
     let count = if area.width >= 70 { 5 } else { 3 };
     let spec = ChartSpec {
@@ -1347,6 +1355,7 @@ mod tests {
             window_start_ts: now - TimeRange::D7.duration_secs(),
             window_end_ts: now,
             live_points: VecDeque::new(),
+            live_window: LIVE_MIN_WINDOW_SECS,
             live_prev: None,
             live_extras: LiveExtras {
                 root_disk: Some(crate::sampler::RootDiskInfo {
@@ -1436,6 +1445,109 @@ mod tests {
         assert!(app.chart_cache.is_none());
         app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
         assert!(app.should_quit);
+    }
+
+    fn dummy_snapshot(tick: u64) -> RawSnapshot {
+        let cpu = CpuTimes {
+            user: tick * 50,
+            idle: tick * 50,
+            ..CpuTimes::default()
+        };
+        RawSnapshot {
+            cpu,
+            cpu_cores: vec![cpu],
+            net: NetCounters {
+                rx_bytes: tick * 1000,
+                tx_bytes: tick * 500,
+            },
+            disk: DiskCounters {
+                read_bytes: tick * 4096,
+                write_bytes: tick * 2048,
+            },
+        }
+    }
+
+    fn dummy_instant() -> InstantMetrics {
+        InstantMetrics {
+            mem_bp: 3000,
+            swap_bp: 100,
+            load1_x100: 42,
+            tcp_conns: 12,
+        }
+    }
+
+    #[test]
+    fn test_live_persists_across_range_switch_and_collects_in_history() {
+        let mut app = sample_app();
+        let t0 = Instant::now();
+        app.live_mode = true;
+        app.live_prev = Some((dummy_snapshot(0), t0));
+        app.record_live_sample(
+            dummy_snapshot(1),
+            dummy_instant(),
+            t0 + Duration::from_secs(1),
+            1_704_672_001.0,
+        );
+        assert_eq!(app.live_points.len(), 1);
+
+        // Switch to history mode: polling remains scheduled and keeps sampling.
+        app.live_mode = false;
+        assert!(app.next_poll_timeout().is_some());
+        app.record_live_sample(
+            dummy_snapshot(2),
+            dummy_instant(),
+            t0 + Duration::from_secs(2),
+            1_704_672_002.0,
+        );
+        assert_eq!(app.live_points.len(), 2);
+
+        // Switching back to Live preserves points and baseline without error.
+        assert!(app.handle_key(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert!(app.live_mode);
+        assert!(!app.should_quit);
+        assert!(app.fatal_error.is_none());
+        assert_eq!(app.live_points.len(), 2);
+        assert_eq!(app.live_points[0].pt.x, 1_704_672_001.0);
+        assert_eq!(app.live_points[1].pt.x, 1_704_672_002.0);
+    }
+
+    #[test]
+    fn test_live_points_pruned_to_current_window() {
+        let mut app = sample_app();
+        let t0 = Instant::now();
+        app.live_mode = true;
+        app.set_live_window(120);
+        app.live_prev = Some((dummy_snapshot(0), t0));
+
+        for i in 1..=150_u64 {
+            app.record_live_sample(
+                dummy_snapshot(i),
+                dummy_instant(),
+                t0 + Duration::from_secs(i),
+                1_704_672_000.0 + i as f64,
+            );
+        }
+        // Only points within [latest - 120, latest] are kept.
+        assert_eq!(app.live_points.len(), 121);
+        assert_eq!(app.live_points.front().unwrap().pt.x, 1_704_672_030.0);
+        assert_eq!(app.live_points.back().unwrap().pt.x, 1_704_672_150.0);
+
+        // Narrowing the terminal window prunes immediately to the new window.
+        let backend = TestBackend::new(40, 24); // live_window_secs(40) == 60
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+        assert_eq!(app.live_window, 60);
+        assert_eq!(app.live_points.len(), 61);
+        assert_eq!(app.live_points.front().unwrap().pt.x, 1_704_672_090.0);
+
+        // Even on a backward wall-clock jump, length stays bounded by window+1.
+        app.record_live_sample(
+            dummy_snapshot(151),
+            dummy_instant(),
+            t0 + Duration::from_secs(151),
+            1_704_670_000.0,
+        );
+        assert_eq!(app.live_points.len(), 61);
     }
 
     #[test]
