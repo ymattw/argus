@@ -54,8 +54,8 @@ jobs:
           ls -lh "$bin"
           mkdir -p "staging/${pkg}" dist
           install -m 0755 "$bin" "staging/${pkg}/argus"
-          install -m 0755 deploy/install.sh "staging/${pkg}/install.sh"
-          install -m 0644 deploy/argus.service "staging/${pkg}/argus.service"
+          install -m 0755 assets/install.sh "staging/${pkg}/install.sh"
+          install -m 0644 assets/argus.service "staging/${pkg}/argus.service"
           tar -C staging -czf "dist/${pkg}.tar.gz" "${pkg}"
           (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
       - uses: actions/upload-artifact@v4

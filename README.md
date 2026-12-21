@@ -3,6 +3,8 @@
 Lightweight single-binary Linux system metrics collector, SQLite3 history store,
 plain-text reporter, and terminal dashboard (TUI).
 
+![argus TUI](assets/screenshot.jpg)
+
 ## Features
 
 - Pure `/proc` and `/sys` sampling with zero external runtime dependencies or
