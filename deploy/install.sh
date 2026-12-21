@@ -25,11 +25,18 @@ if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
         "${SERVICE_USER}"
 fi
 
-install -d -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 0775 "${INSTALL_DIR}"
+install -d -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 2775 "${INSTALL_DIR}"
 
 if systemctl is-active --quiet argus; then
     systemctl stop argus
 fi
+
+for db_file in "${INSTALL_DIR}"/metrics.db*; do
+    if [ -f "${db_file}" ]; then
+        chown "${SERVICE_USER}:${SERVICE_GROUP}" "${db_file}"
+        chmod 0660 "${db_file}"
+    fi
+done
 
 install -o "${SERVICE_USER}" -g "${SERVICE_GROUP}" -m 0755 \
     "${BIN_SRC}" "${INSTALL_DIR}/argus"
@@ -42,6 +49,6 @@ systemctl enable argus
 systemctl restart argus
 
 echo "Service status: $(systemctl is-active argus)"
-echo "Note: for non-root history/report access, add the user to '${SERVICE_GROUP}'"
-echo "and run 'newgrp ${SERVICE_GROUP}' in their shell:"
-echo "  sudo usermod -aG ${SERVICE_GROUP} <user>"
+echo "Note: for non-root history/report access, add your user to" \
+    "'${SERVICE_GROUP}' and re-login:"
+echo "  sudo usermod -aG ${SERVICE_GROUP} \"\$USER\""

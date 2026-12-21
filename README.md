@@ -64,10 +64,8 @@ cd argus-linux-$(uname -m) && sudo ./install.sh
 ```
 
 Any non-root user can run `argus` in Live view. To view historical data or
-`argus report` without `sudo`, add the user to group `adm` (run `newgrp adm` to
-apply in the current shell without re-logging in):
+`argus report` without `sudo`, add your user to group `adm` and re-login:
 
 ```sh
 sudo usermod -aG adm "$USER"
-newgrp adm
 ```

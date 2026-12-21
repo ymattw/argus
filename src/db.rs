@@ -45,13 +45,24 @@ pub struct Database {
 
 impl Database {
     pub fn open_rw<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let path = path.as_ref();
+        // Pre-create with default 0666 mode so process UMask (e.g. 0007 in
+        // systemd -> 0660) governs permissions instead of SQLite's 0644,
+        // which strips group-write needed by WAL `-shm` readers.
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| {
+                format!("failed to open db '{}': {e}", path.display())
+            })?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn =
-            Connection::open_with_flags(path.as_ref(), flags).map_err(|e| {
-                format!("failed to open db '{}': {e}", path.as_ref().display())
-            })?;
+        let conn = Connection::open_with_flags(path, flags).map_err(|e| {
+            format!("failed to open db '{}': {e}", path.display())
+        })?;
         Self::configure_rw(&conn)?;
         Ok(Self { conn })
     }
@@ -221,7 +232,7 @@ impl Database {
     }
 }
 
-const ADM_FIX: &str = "Fix: add your user to group 'adm':\n  sudo usermod -aG adm \"$USER\"\n  newgrp adm";
+const ADM_FIX: &str = "Fix: add your user to group 'adm', then re-login:\n  sudo usermod -aG adm \"$USER\"";
 
 fn check_ro_access(path: &Path) -> Result<(), String> {
     if let Err(e) = File::open(path) {
