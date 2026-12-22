@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc,
+};
 use clap::ValueEnum;
 
 use crate::db::Sample;
@@ -655,6 +657,26 @@ pub fn format_live_ts(ts: i64) -> String {
     local_datetime(ts).format("%H:%M:%S").to_string()
 }
 
+pub fn format_window_span(
+    start_ts: i64,
+    end_ts: i64,
+    range: TimeRange,
+) -> String {
+    let s = local_datetime(start_ts);
+    let e = local_datetime(end_ts);
+    if range.is_daily_chart() {
+        if s.year() == e.year() {
+            format!("{}–{}", s.format("%b %d"), e.format("%b %d"))
+        } else {
+            format!("{}–{}", s.format("%Y %b %d"), e.format("%Y %b %d"))
+        }
+    } else if s.date_naive() == e.date_naive() {
+        format!("{}–{}", s.format("%b %d %H:%M"), e.format("%H:%M"))
+    } else {
+        format!("{}–{}", s.format("%b %d %H:%M"), e.format("%b %d %H:%M"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +828,57 @@ mod tests {
             .unwrap()
             .timestamp();
         assert_eq!(format_live_ts(ts), "00:01:05");
+
+        let t1 = Local
+            .with_ymd_and_hms(2024, 6, 15, 8, 30, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let t2 = Local
+            .with_ymd_and_hms(2024, 6, 15, 9, 30, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_window_span(t1, t2, TimeRange::H1),
+            "Jun 15 08:30–09:30"
+        );
+
+        let t3 = Local
+            .with_ymd_and_hms(2024, 6, 16, 9, 30, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_window_span(t2, t3, TimeRange::H24),
+            "Jun 15 09:30–Jun 16 09:30"
+        );
+
+        let d1 = Local
+            .with_ymd_and_hms(2024, 6, 1, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let d2 = Local
+            .with_ymd_and_hms(2024, 6, 8, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert_eq!(format_window_span(d1, d2, TimeRange::D7), "Jun 01–Jun 08");
+
+        let y1 = Local
+            .with_ymd_and_hms(2024, 12, 29, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let y2 = Local
+            .with_ymd_and_hms(2025, 1, 5, 12, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            format_window_span(y1, y2, TimeRange::D7),
+            "2024 Dec 29–2025 Jan 05"
+        );
     }
 }

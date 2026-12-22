@@ -31,12 +31,13 @@ use crate::sampler::{
 use crate::stats::{
     build_chart_series, bytes_rate_unit_scale, format_axis_ts,
     format_bytes_iec, format_bytes_rate, format_live_ts, format_mem_total,
-    format_rate_bps, format_uptime, rate_unit_scale, summarize, AggMode,
-    ChartPoint, Summary, TimeRange,
+    format_rate_bps, format_uptime, format_window_span, rate_unit_scale,
+    summarize, AggMode, ChartPoint, Summary, TimeRange,
 };
 
 const LIVE_MIN_WINDOW_SECS: usize = 60;
 const LIVE_MAX_WINDOW_SECS: usize = 900;
+const LIVE_MAX_RETENTION_SECS: usize = 3_600;
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const LIVE_EXTRAS_INTERVAL: Duration = Duration::from_secs(10);
 /// Only this many per-core series are charted, so only parse this many.
@@ -105,11 +106,16 @@ struct App {
 
     samples: Vec<Sample>,
     summary: Summary,
+    history_offset: usize,
+    history_anchor_ts: i64,
+    oldest_sample_ts: Option<i64>,
     window_start_ts: i64,
     window_end_ts: i64,
 
     live_points: VecDeque<LivePoint>,
     live_window: usize,
+    live_offset: usize,
+    live_anchor_ts: f64,
     live_prev: Option<(RawSnapshot, Instant)>,
     live_extras: LiveExtras,
     last_extras_tick: Instant,
@@ -151,10 +157,15 @@ impl App {
             live_mode: false,
             samples: Vec::new(),
             summary: Summary::default(),
+            history_offset: 0,
+            history_anchor_ts: now_ts,
+            oldest_sample_ts: None,
             window_start_ts: now_ts - range.duration_secs(),
             window_end_ts: now_ts,
             live_points: VecDeque::new(),
             live_window: LIVE_MIN_WINDOW_SECS,
+            live_offset: 0,
+            live_anchor_ts: 0.0,
             live_prev: None,
             live_extras: LiveExtras::default(),
             last_extras_tick: Instant::now(),
@@ -179,18 +190,33 @@ impl App {
         self.should_quit = true;
     }
 
+    fn can_step_history_back(&self) -> bool {
+        self.oldest_sample_ts
+            .is_some_and(|oldest| oldest < self.window_start_ts)
+    }
+
     fn reload_history(&mut self) {
-        let now_ts = Utc::now().timestamp();
-        self.window_end_ts = now_ts;
-        self.window_start_ts = now_ts - self.range.duration_secs();
+        if self.history_offset == 0 {
+            self.history_anchor_ts = Utc::now().timestamp();
+        }
+        let span = self.range.duration_secs();
+        let shift = span.saturating_mul(self.history_offset as i64);
+        self.window_end_ts = self.history_anchor_ts.saturating_sub(shift);
+        self.window_start_ts = self.window_end_ts.saturating_sub(span);
         self.live_extras = read_live_extras();
         self.last_extras_tick = Instant::now();
         self.chart_cache = None;
 
-        match Database::open_ro(&self.db_path)
-            .and_then(|db| db.query_since(self.window_start_ts))
-        {
-            Ok(rows) => {
+        let res = Database::open_ro(&self.db_path).and_then(|db| {
+            let oldest = db.first_sample_ts()?;
+            let rows =
+                db.query_range(self.window_start_ts, self.window_end_ts)?;
+            Ok((oldest, rows))
+        });
+
+        match res {
+            Ok((oldest, rows)) => {
+                self.oldest_sample_ts = oldest;
                 self.summary = summarize(&rows, self.range);
                 self.samples = rows;
             }
@@ -204,6 +230,8 @@ impl App {
 
     fn enter_live(&mut self) {
         self.live_mode = true;
+        self.history_offset = 0;
+        self.live_offset = 0;
         self.samples = Vec::new();
         self.chart_cache = None;
         self.live_extras = read_live_extras();
@@ -243,20 +271,71 @@ impl App {
     fn set_live_window(&mut self, window_secs: usize) {
         self.live_window =
             window_secs.clamp(LIVE_MIN_WINDOW_SECS, LIVE_MAX_WINDOW_SECS);
-        self.prune_live_points();
+        self.clamp_live_offset();
+    }
+
+    fn live_view_bounds(&self) -> Option<(f64, f64)> {
+        let latest_ts = self.live_points.back()?.pt.x;
+        let x_max = if self.live_offset == 0 {
+            latest_ts
+        } else {
+            let shift = (self.live_offset * self.live_window) as f64;
+            (self.live_anchor_ts - shift).min(latest_ts)
+        };
+        let x_min = x_max - self.live_window as f64;
+        Some((x_min, x_max))
+    }
+
+    fn visible_live_points(&self) -> Vec<&LivePoint> {
+        let Some((x_min, x_max)) = self.live_view_bounds() else {
+            return Vec::new();
+        };
+        self.live_points
+            .iter()
+            .filter(|p| p.pt.x >= x_min && p.pt.x <= x_max)
+            .collect()
+    }
+
+    fn can_step_live_back(&self) -> bool {
+        let Some(oldest_ts) = self.live_points.front().map(|p| p.pt.x) else {
+            return false;
+        };
+        let Some((x_min, _)) = self.live_view_bounds() else {
+            return false;
+        };
+        oldest_ts < x_min
+    }
+
+    fn clamp_live_offset(&mut self) {
+        if self.live_offset == 0 {
+            return;
+        }
+        let Some(oldest_ts) = self.live_points.front().map(|p| p.pt.x) else {
+            self.live_offset = 0;
+            return;
+        };
+        while self.live_offset > 0 {
+            if let Some((_, x_max)) = self.live_view_bounds() {
+                if x_max >= oldest_ts {
+                    break;
+                }
+            }
+            self.live_offset -= 1;
+        }
     }
 
     fn prune_live_points(&mut self) {
         if let Some(latest_ts) = self.live_points.back().map(|p| p.pt.x) {
-            let cutoff = latest_ts - self.live_window as f64;
+            let cutoff = latest_ts - LIVE_MAX_RETENTION_SECS as f64;
             while self.live_points.front().is_some_and(|p| p.pt.x < cutoff) {
                 self.live_points.pop_front();
             }
         }
-        let max_len = self.live_window.saturating_add(1);
+        let max_len = LIVE_MAX_RETENTION_SECS.saturating_add(1);
         while self.live_points.len() > max_len {
             self.live_points.pop_front();
         }
+        self.clamp_live_offset();
     }
 
     fn record_live_sample(
@@ -374,6 +453,9 @@ impl App {
                 if !self.live_mode {
                     self.enter_live();
                     true
+                } else if self.live_offset > 0 {
+                    self.live_offset = 0;
+                    true
                 } else {
                     false
                 }
@@ -398,8 +480,61 @@ impl App {
                 self.agg_mode = self.agg_mode.toggle();
                 true
             }
+            KeyCode::Left => {
+                if self.live_mode {
+                    self.step_live_back()
+                } else {
+                    self.step_history_back()
+                }
+            }
+            KeyCode::Right => {
+                if self.live_mode {
+                    self.step_live_forward()
+                } else {
+                    self.step_history_forward()
+                }
+            }
             _ => false,
         }
+    }
+
+    fn step_live_back(&mut self) -> bool {
+        if !self.can_step_live_back() {
+            return false;
+        }
+        if self.live_offset == 0 {
+            if let Some(latest_ts) = self.live_points.back().map(|p| p.pt.x) {
+                self.live_anchor_ts = latest_ts;
+            }
+        }
+        self.live_offset = self.live_offset.saturating_add(1);
+        true
+    }
+
+    fn step_live_forward(&mut self) -> bool {
+        if self.live_offset == 0 {
+            return false;
+        }
+        self.live_offset -= 1;
+        true
+    }
+
+    fn step_history_back(&mut self) -> bool {
+        if !self.can_step_history_back() {
+            return false;
+        }
+        self.history_offset = self.history_offset.saturating_add(1);
+        self.reload_history();
+        true
+    }
+
+    fn step_history_forward(&mut self) -> bool {
+        if self.history_offset == 0 {
+            return false;
+        }
+        self.history_offset -= 1;
+        self.reload_history();
+        true
     }
 
     fn select_metric(&mut self, metric: ChartMetric) -> bool {
@@ -414,6 +549,7 @@ impl App {
     fn select_range(&mut self, range: TimeRange) {
         self.live_mode = false;
         self.range = range;
+        self.history_offset = 0;
         self.reload_history();
     }
 }
@@ -556,16 +692,18 @@ fn draw_ui(f: &mut Frame<'_>, app: &mut App) {
     }
 }
 
+fn active_tab_style() -> Style {
+    Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+}
+
 fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
     let pad = app.host.len().max(5);
     let inactive_tab = Style::default().fg(Color::White);
+    let active_tab = active_tab_style();
     let live_span = if app.live_mode {
-        Span::styled(
-            "[0:live]",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
-        )
+        Span::styled("[0:live]", active_tab)
     } else {
         Span::styled("[0:live]", inactive_tab)
     };
@@ -585,18 +723,41 @@ fn draw_header(f: &mut Frame<'_>, area: Rect, app: &App) {
         line1.push(Span::raw(" "));
         let active = !app.live_mode && app.range == r;
         let label = format!("[{}:{}]", i + 1, r.label());
-        let style = if active {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else {
-            inactive_tab
-        };
+        let style = if active { active_tab } else { inactive_tab };
         line1.push(Span::styled(label, style));
     }
 
+    if app.live_mode && app.live_offset > 0 {
+        if let Some((x_min, x_max)) = app.live_view_bounds() {
+            line1.push(Span::raw(" | "));
+            line1.push(Span::styled(
+                format!(
+                    "{}–{}",
+                    format_live_ts(x_min.round() as i64),
+                    format_live_ts(x_max.round() as i64),
+                ),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    } else if !app.live_mode && app.history_offset > 0 {
+        line1.push(Span::raw(" | "));
+        line1.push(Span::styled(
+            format_window_span(
+                app.window_start_ts,
+                app.window_end_ts,
+                app.range,
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     let (load_str, tcp_str) = if app.live_mode {
-        match app.live_points.back() {
+        let vis = app.visible_live_points();
+        match vis.last() {
             Some(p) => (format!("{:.2}", p.load1), p.tcp_conns.to_string()),
             None => ("-".to_string(), "-".to_string()),
         }
@@ -872,8 +1033,8 @@ fn draw_history_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
 
 fn draw_live_cards(f: &mut Frame<'_>, area: Rect, app: &App) {
     let cols = card_cols(area);
-    let vis = &app.live_points;
-    let last = vis.back();
+    let vis = app.visible_live_points();
+    let last = vis.last().copied();
     let cpu_peak = vis.iter().map(|p| p.pt.cpu).fold(0.0_f64, f64::max);
     let mem_peak = vis.iter().map(|p| p.pt.mem).fold(0.0_f64, f64::max);
     let dr_peak = vis
@@ -1008,9 +1169,7 @@ fn chart_block(app: &App) -> Block<'static> {
             spans.push(Span::raw(" "));
         }
         let style = if app.metric == *m {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            active_tab_style()
         } else {
             Style::default().fg(Color::White)
         };
@@ -1023,6 +1182,32 @@ fn chart_block(app: &App) -> Block<'static> {
             Style::default().fg(Color::Yellow),
         ));
     }
+    let can_prev = if app.live_mode {
+        app.can_step_live_back()
+    } else {
+        app.can_step_history_back()
+    };
+    let can_next = if app.live_mode {
+        app.live_offset > 0
+    } else {
+        app.history_offset > 0
+    };
+    let prev_style = if can_prev {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let next_style = if can_next {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled("[", Style::default().fg(Color::DarkGray)));
+    spans.push(Span::styled("←", prev_style));
+    spans.push(Span::styled("/", Style::default().fg(Color::DarkGray)));
+    spans.push(Span::styled("→", next_style));
+    spans.push(Span::styled("]", Style::default().fg(Color::DarkGray)));
     spans.push(Span::raw(" "));
     Block::default()
         .borders(Borders::ALL)
@@ -1133,17 +1318,22 @@ fn render_metric_chart<'a>(
 
 fn draw_live_chart(f: &mut Frame<'_>, area: Rect, app: &App) {
     let block = chart_block(app);
-    let vis = &app.live_points;
-    let Some(latest_ts) = vis.back().map(|p| p.pt.x) else {
+    let Some((x_min, x_max)) = app.live_view_bounds() else {
         let msg = Paragraph::new("Collecting live samples (1s interval)...")
             .style(Style::default().fg(Color::DarkGray))
             .block(block);
         f.render_widget(msg, area);
         return;
     };
+    let vis = app.visible_live_points();
+    if vis.is_empty() {
+        let msg = Paragraph::new("No live samples in this window.")
+            .style(Style::default().fg(Color::DarkGray))
+            .block(block);
+        f.render_widget(msg, area);
+        return;
+    }
 
-    let x_min = latest_ts - app.live_window as f64;
-    let x_max = latest_ts;
     let count = if area.width >= 70 { 5 } else { 3 };
     let spec = ChartSpec {
         block,
@@ -1208,7 +1398,7 @@ fn draw_live_chart(f: &mut Frame<'_>, area: Rect, app: &App) {
             area,
             spec,
             app.metric,
-            vis.iter().map(|p| &p.pt),
+            vis.into_iter().map(|p| &p.pt),
         );
     }
 }
@@ -1506,10 +1696,15 @@ mod tests {
             live_mode: false,
             samples,
             summary,
+            history_offset: 0,
+            history_anchor_ts: now,
+            oldest_sample_ts: Some(now - 14 * 43_200),
             window_start_ts: now - TimeRange::D7.duration_secs(),
             window_end_ts: now,
             live_points: VecDeque::new(),
             live_window: LIVE_MIN_WINDOW_SECS,
+            live_offset: 0,
+            live_anchor_ts: 0.0,
             live_prev: None,
             live_extras: LiveExtras {
                 root_disk: Some(crate::sampler::RootDiskInfo {
@@ -1679,14 +1874,15 @@ mod tests {
     }
 
     #[test]
-    fn test_live_points_pruned_to_current_window() {
+    fn test_live_points_retained_up_to_one_hour_and_navigable() {
         let mut app = sample_app();
         let t0 = Instant::now();
         app.live_mode = true;
-        app.set_live_window(120);
+        app.set_live_window(60);
         app.live_prev = Some((dummy_snapshot(0), t0));
 
-        for i in 1..=150_u64 {
+        // Capture 3700 samples (> 1h): retained buffer caps at 3601 (1h).
+        for i in 1..=3700_u64 {
             app.record_live_sample(
                 dummy_snapshot(i),
                 dummy_instant(),
@@ -1694,27 +1890,48 @@ mod tests {
                 1_704_672_000.0 + i as f64,
             );
         }
-        // Only points within [latest - 120, latest] are kept.
-        assert_eq!(app.live_points.len(), 121);
-        assert_eq!(app.live_points.front().unwrap().pt.x, 1_704_672_030.0);
-        assert_eq!(app.live_points.back().unwrap().pt.x, 1_704_672_150.0);
+        assert_eq!(app.live_points.len(), LIVE_MAX_RETENTION_SECS + 1);
+        assert_eq!(app.live_points.front().unwrap().pt.x, 1_704_672_100.0);
+        assert_eq!(app.live_points.back().unwrap().pt.x, 1_704_675_700.0);
 
-        // Narrowing the terminal window prunes immediately to the new window.
+        // Visible window only exposes the active 60s slice.
+        let vis = app.visible_live_points();
+        assert_eq!(vis.len(), 61);
+        assert_eq!(vis.first().unwrap().pt.x, 1_704_675_640.0);
+        assert_eq!(vis.last().unwrap().pt.x, 1_704_675_700.0);
+
+        // Right at offset 0 is a no-op; Left steps back by live_window (60s).
+        assert!(!app.handle_key(KeyCode::Right, KeyModifiers::NONE));
+        assert!(app.handle_key(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.live_offset, 1);
+        let vis = app.visible_live_points();
+        assert_eq!(vis.first().unwrap().pt.x, 1_704_675_580.0);
+        assert_eq!(vis.last().unwrap().pt.x, 1_704_675_640.0);
+
+        // Render with live_offset > 0.
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+
+        // Pressing '0' in Live mode jumps back to the live edge.
+        assert!(app.handle_key(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert_eq!(app.live_offset, 0);
+
+        // Narrowing the terminal preserves the 1h retained buffer.
         let backend = TestBackend::new(40, 24); // live_window_secs(40) == 60
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
         assert_eq!(app.live_window, 60);
-        assert_eq!(app.live_points.len(), 61);
-        assert_eq!(app.live_points.front().unwrap().pt.x, 1_704_672_090.0);
+        assert_eq!(app.live_points.len(), LIVE_MAX_RETENTION_SECS + 1);
 
-        // Even on a backward wall-clock jump, length stays bounded by window+1.
+        // Even on a backward wall-clock jump, length stays bounded by 1h + 1.
         app.record_live_sample(
-            dummy_snapshot(151),
+            dummy_snapshot(3701),
             dummy_instant(),
-            t0 + Duration::from_secs(151),
+            t0 + Duration::from_secs(3701),
             1_704_670_000.0,
         );
-        assert_eq!(app.live_points.len(), 61);
+        assert_eq!(app.live_points.len(), LIVE_MAX_RETENTION_SECS + 1);
     }
 
     #[test]
@@ -1726,5 +1943,98 @@ mod tests {
         let err = app.fatal_error.expect("expected fatal_error");
         assert!(err.contains("not found"));
         assert!(err.contains("Fix:"));
+    }
+
+    #[test]
+    fn test_history_arrow_navigation() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "argus_tui_nav_{}_{}.db",
+            std::process::id(),
+            nanos
+        ));
+
+        let now = Utc::now().timestamp();
+        let mk = |ts: i64, cpu_bp: u16| Sample {
+            ts,
+            dt_sec: 60,
+            cpu_bp,
+            steal_bp: 0,
+            mem_bp: 2000,
+            swap_bp: 0,
+            load1_x100: 10,
+            tcp_conns: 5,
+            rx_bytes: 1000,
+            tx_bytes: 500,
+            disk_read_bytes: 100,
+            disk_write_bytes: 50,
+        };
+        // Samples in current 1h, previous 1h, and 2h ago.
+        let rw = Database::open_rw(&path).unwrap();
+        rw.insert_samples(&[
+            mk(now - 9000, 1000),
+            mk(now - 5400, 2000),
+            mk(now - 1800, 3000),
+        ])
+        .unwrap();
+        drop(rw);
+
+        let mut app = sample_app();
+        app.db_path = path.clone();
+
+        // In Live mode with no captured samples, Left/Right do nothing.
+        app.live_mode = true;
+        assert!(!app.handle_key(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!app.handle_key(KeyCode::Right, KeyModifiers::NONE));
+
+        // Select 1h range (offset 0 -> latest 1h).
+        assert!(app.handle_key(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.range, TimeRange::H1);
+        assert_eq!(app.history_offset, 0);
+        assert_eq!(app.samples.len(), 1);
+        assert_eq!(app.samples[0].cpu_bp, 3000);
+        // Right at offset 0 is a no-op.
+        assert!(!app.handle_key(KeyCode::Right, KeyModifiers::NONE));
+
+        // Left steps back 1h.
+        assert!(app.handle_key(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 1);
+        assert_eq!(app.samples.len(), 1);
+        assert_eq!(app.samples[0].cpu_bp, 2000);
+
+        // Render with history_offset > 0 to cover header/chart indicators.
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+
+        // Left steps back another 1h (now window_start <= oldest_sample_ts).
+        assert!(app.handle_key(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 2);
+        assert_eq!(app.samples.len(), 1);
+        assert_eq!(app.samples[0].cpu_bp, 1000);
+
+        // Further Left is blocked because no older samples exist.
+        assert!(!app.handle_key(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 2);
+
+        // Right steps forward 1h.
+        assert!(app.handle_key(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.history_offset, 1);
+        assert_eq!(app.samples[0].cpu_bp, 2000);
+
+        // Switching range resets offset to 0.
+        assert!(app.handle_key(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.range, TimeRange::D7);
+        assert_eq!(app.history_offset, 0);
+        assert_eq!(app.samples.len(), 3);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

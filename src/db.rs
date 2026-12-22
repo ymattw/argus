@@ -174,6 +174,14 @@ impl Database {
             .map_err(|e| format!("failed to cleanup old samples: {e}"))
     }
 
+    pub fn first_sample_ts(&self) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row("SELECT MIN(ts) FROM samples", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .map_err(|e| format!("failed to query first sample timestamp: {e}"))
+    }
+
     pub fn last_sample_ts(&self) -> Result<Option<i64>, String> {
         self.conn
             .query_row("SELECT MAX(ts) FROM samples", [], |row| {
@@ -183,6 +191,14 @@ impl Database {
     }
 
     pub fn query_since(&self, start_ts: i64) -> Result<Vec<Sample>, String> {
+        self.query_range(start_ts, i64::MAX)
+    }
+
+    pub fn query_range(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<Vec<Sample>, String> {
         let mut stmt = self
             .conn
             .prepare(
@@ -190,13 +206,13 @@ impl Database {
                         load1_x100, tcp_conns, rx_bytes, tx_bytes,
                         disk_read_bytes, disk_write_bytes
                  FROM samples
-                 WHERE ts >= ?1
+                 WHERE ts >= ?1 AND ts <= ?2
                  ORDER BY ts ASC",
             )
             .map_err(|e| format!("failed to prepare sample query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![start_ts], |row| {
+            .query_map(params![start_ts, end_ts], |row| {
                 Ok(Sample {
                     ts: row.get(0)?,
                     dt_sec: row.get(1)?,
@@ -216,7 +232,12 @@ impl Database {
 
         // Pre-size for one-minute samples to avoid repeated doubling
         // (skipped for unbounded queries such as `start_ts = 0`).
-        let span = chrono::Utc::now().timestamp() - start_ts;
+        let effective_end = if end_ts == i64::MAX {
+            chrono::Utc::now().timestamp()
+        } else {
+            end_ts
+        };
+        let span = effective_end.saturating_sub(start_ts);
         let hint = if (0..=200 * 86_400).contains(&span) {
             (span / 60 + 16) as usize
         } else {
@@ -287,19 +308,28 @@ mod tests {
     #[test]
     fn test_insert_query_and_last_ts() {
         let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.first_sample_ts().unwrap(), None);
         assert_eq!(db.last_sample_ts().unwrap(), None);
 
         let s1 = make_sample(1_700_000_000, 2500, 10_000, 5_000);
         let s2 = make_sample(1_700_000_060, 3200, 20_000, 8_000);
-        db.insert_samples(&[s2, s1]).unwrap();
+        let s3 = make_sample(1_700_000_120, 4100, 30_000, 9_000);
+        db.insert_samples(&[s3, s2, s1]).unwrap();
 
-        assert_eq!(db.last_sample_ts().unwrap(), Some(1_700_000_060));
+        assert_eq!(db.first_sample_ts().unwrap(), Some(1_700_000_000));
+        assert_eq!(db.last_sample_ts().unwrap(), Some(1_700_000_120));
 
         let all = db.query_since(0).unwrap();
-        assert_eq!(all, vec![s1, s2]);
+        assert_eq!(all, vec![s1, s2, s3]);
 
         let recent = db.query_since(1_700_000_030).unwrap();
-        assert_eq!(recent, vec![s2]);
+        assert_eq!(recent, vec![s2, s3]);
+
+        let mid = db.query_range(1_700_000_000, 1_700_000_060).unwrap();
+        assert_eq!(mid, vec![s1, s2]);
+
+        let empty = db.query_range(1_699_000_000, 1_699_999_999).unwrap();
+        assert!(empty.is_empty());
     }
 
     #[test]

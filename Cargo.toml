@@ -6,7 +6,7 @@ description = "Lightweight local Linux system metrics collector and TUI"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 libc = "0.2"
 ratatui = "0.29"

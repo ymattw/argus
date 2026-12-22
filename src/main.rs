@@ -21,7 +21,7 @@ use crate::stats::TimeRange;
 )]
 struct Cli {
     /// Path to SQLite metrics database
-    #[arg(long, global = true, env = "ARGUS_DB", default_value = DEFAULT_DB_PATH)]
+    #[arg(long, global = true, default_value = DEFAULT_DB_PATH)]
     db: PathBuf,
 
     #[command(subcommand)]
